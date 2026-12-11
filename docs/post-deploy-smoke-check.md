@@ -1,118 +1,95 @@
-# Post-Deploy Smoke Check — Release Criteria
+# v1 post-deploy smoke check
 
-**This is a required gate for every deploy.** A deploy is not complete until this checklist is signed off with one of three outcomes: **pass**, **degraded but acceptable** (enhanced tables missing — core metrics OK), or **blocked** (stop, do not promote to production users).
+Record one outcome: **pass**, **degraded-acceptable** (only approved optional
+sources unavailable), or **blocked**.
 
-Estimated time: ~5 minutes.
-
----
-
-## Release sign-off block
-
-Copy this into your deploy PR or release notes before marking the deploy complete:
-
-```text
-Post-deploy smoke check: [ ] pass  [ ] degraded-acceptable  [ ] blocked
-Checked by: ___________  Date: ___________
-Readiness overall: _______  Warehouse granted: _______
-KPI cards show real values: [ ] yes  [ ] no
-Notes: ___________
-```
-
----
-
-## 1. Readiness API
+## 1. Confirm the deployed App
 
 ```bash
-curl -s "$APP_URL/api/setup/readiness" | python3 -m json.tool
+databricks apps get <app-name> --profile <profile> -o json
 ```
 
-**Pass criteria:**
-- `overall` is `"ready"` or `"core_ready"` (not `"not_ready"` or `"needs_action"`)
-- `warehouse.granted` is `true`
-- All items in `core[]` have `"granted": true`
-- Response arrives in < 30 s (warehouse cold-start excluded)
+Pass:
 
-**Fail signal:** `overall: "not_ready"` means required access is missing or has
-drifted. A normal Git redeploy keeps the existing app service principal, so do
-not reapply grants unless readiness identifies an actual access gap.
+- `app_status.state` is `RUNNING`;
+- the returned URL is the expected app;
+- deployment metadata points to the intended commit.
 
----
+If OAuth authentication is available, inspect startup errors with:
 
-## 2. SP identity matches deployed credentials
+```bash
+databricks apps logs <app-name> --profile <profile>
+```
 
-In the Readiness API response, verify `sp_client_id` is populated. Databricks
-Apps injects `DATABRICKS_CLIENT_ID` for the app's service principal; it is not a
-customer-managed environment override.
+## 2. Run authenticated health checks
 
-**Fail signal:** `sp_client_id` is empty, or the app was deleted and recreated
-with a different principal. In that case, apply grants to the new principal.
+Open the App through Databricks Apps so the platform supplies the trusted
+session identity. Check:
 
----
+- `GET /api/health`
+- `GET /api/setup/readiness?refresh=true`
+- `GET /api/settings/auth-status`
 
-## 3. Platform KPIs load (no fake zeros)
+Pass:
 
-1. Open the app in a browser.
-2. Navigate to the **Platform KPIs** section.
-3. Verify:
-   - Job count, query count, cluster count, and model serving counts show real values (not `0` or `—`).
-   - If any card shows `—` with a reason like "query.history grant required", the corresponding SP grant is missing — apply the grant bundle from **Settings → Permissions & Access**.
-   - No card shows `$0.00` when the date range has activity.
+- health is successful;
+- core readiness is ready;
+- warehouse access is granted;
+- both core billing tables are granted;
+- auth mode is service principal.
 
-**Fail signal:** A KPI shows `0` for a metric that historically had data → fake-zero regression. Check `system.query.history` and `system.lakeflow.pipelines` grants.
+Do not pass forged `X-Forwarded-*` headers from an unauthenticated client. They
+are not a substitute for the Databricks Apps authentication boundary.
 
----
+## 3. Verify data
 
-## 4. Diagnostics API
+1. Open DBU Overview for the last complete 30 days.
+2. Compare total usage/cost with a bounded query against
+   `system.billing.usage`.
+3. Confirm workspace filtering excludes a known out-of-scope workspace.
+4. Confirm a missing optional grant displays unavailable, not zero.
+5. If query history is approved, verify the SQL tab and acknowledge that it
+   displays identity and statement previews.
 
-1. Call `GET /api/debug/run` as an app administrator.
-2. Verify all core checks report a passing status.
+## 4. Verify managed data
 
-**Acceptable:** Enhanced table checks in amber if optional grants not applied.
+Under **Settings → Data & tables**:
 
-**Fail signal:** Any core check in red → apply grants and re-run. If warehouse check fails → SP needs CAN_USE on the configured warehouse.
+- all nine aggregates are listed;
+- the last successful refresh is current;
+- the configured retention window is expected;
+- no rebuild is still running or partially failed.
 
----
+Under **Settings → Identity & Permissions**:
 
-## 5. Cache invalidation after grant apply
+- the Owner is an Admin;
+- at least one Admin remains;
+- a Consumer can view but cannot perform an Admin mutation;
+- App ACL membership matches the intended audience.
 
-If readiness reports a missing grant:
+## 5. Exercise a non-destructive refresh
 
-1. In **Settings → Identity & Permissions**, click **Run SP Grants**.
-2. After the grant completes, verify the Readiness section updates within 5 seconds (no manual refresh required).
+Refresh one dashboard tab. Pass when the tab refetches without triggering a
+full aggregate rebuild. Do not execute the destructive drop endpoint during a
+smoke test.
 
-**Fail signal:** Readiness section still shows stale state after grant → `queryClient.invalidateQueries` is not firing; check the `READINESS_QUERY_KEY` import in `SettingsPermissions.tsx`.
+## 6. Record evidence
 
----
+```text
+v1 post-deploy result: pass | degraded-acceptable | blocked
+App:
+App URL:
+Cloud / region:
+Commit:
+Checked by / date:
+Readiness:
+Warehouse:
+Managed catalog.schema:
+Aggregate count: 9
+Optional unavailable sources:
+Rollback commit:
+Notes / request IDs:
+```
 
-## 6. Drop Tables safety gate
-
-1. Open **Settings → Data & tables**.
-2. Verify the **Drop Tables** button is present.
-3. If all tables exist (healthy), click it — a CONFIRM input must appear.
-4. Type `con` (lowercase partial) — **Confirm Drop** button must remain disabled.
-5. Type `CONFIRM` (exact) — button becomes active.
-6. Click **Cancel** / close the dialog — do not proceed with the actual drop.
-
-**Fail signal:** Drop Tables is enabled without requiring CONFIRM, or it's enabled when tables are missing.
-
----
-
-## 7. Auth mode displayed correctly
-
-Call `GET /api/settings/auth-status`:
-
-- `Auth mode` must show `"service_principal"`.
-- Forwarded user credentials must not be active for SQL.
-
----
-
-## Quick pass/fail summary
-
-| Check | Pass | Fail → Action |
-|---|---|---|
-| Readiness `overall` | `ready` / `core_ready` | Re-apply SP grant bundle |
-| `sp_client_id` | Populated | Check the app identity; reapply grants only if it changed |
-| Platform KPIs show real values | Non-zero values | Apply missing table grants |
-| Diagnostics all green | All pass | Apply the endpoint's remediation guidance |
-| Cache refreshes after grant | Auto-refresh | Check READINESS_QUERY_KEY import |
-| Drop Tables requires CONFIRM | Gated | Regression — revert SettingsConfig change |
+A blocked check requires rollback or remediation before users are directed to
+the release. Follow the [support runbook](support-runbook.md).

@@ -1,54 +1,80 @@
-# Release checks
+# v1 release verification
 
-## Fast publish/deploy gate
+Run checks from a clean checkout of the exact commit to deploy. No browser
+automation is part of this gate.
 
-The hot path runs a bounded allowlist of release-critical checks:
+## Maintainer gate
 
-```bash
-bash scripts/release-check.sh --fast
-```
-
-It verifies export anonymization and secret handling, deployment manifests and
-authorization boundaries, shell syntax, the customer-safe public tree, and an
-isolated frontend build that must match committed `static/` byte-for-byte.
-`sync-mirror.sh` uses this tier and skips its working-tree public scan because
-the mirror immediately validates the exact public stage derived from
-`origin/main`. `dba_deploy.sh` runs the same fast tier once, before any platform
-call, through `scripts/deploy-preflight.sh`.
-
-## Full audit gate
-
-Run the complete deterministic audit from the repository root:
+The internal source includes the deterministic release runner:
 
 ```bash
 bash scripts/release-check.sh --full
 ```
 
-`--full` is the default for compatibility. The full gate requires the Bun
-version pinned by `client/package.json` and performs a
-frozen install. It then runs the complete client lint, typecheck, and unit-test
-suites; Python lint and all deterministic backend tests; Python and Bun lock consistency;
-syntax checks for every tracked shell script; the public-tree validator; and an
-isolated production build that must match committed `static/` byte-for-byte.
-The deterministic backend and frontend suites include an explicit AWS, Azure,
-and GCP matrix for host/account routing, deployment metadata, cloud-cost status,
-instance-family parsing, source logos, and workspace region presentation.
+It runs frozen frontend dependencies, lint, typecheck, unit tests, backend
+lint/tests, lock and requirements consistency, shell checks, public-stage
+validation, and a byte-for-byte comparison of a clean frontend build with the
+committed `static/` artifact.
 
-Tests that need live credentials or infrastructure must carry the `external`
-and `integration` pytest markers. Unmarked tests cannot open internet sockets,
-and every backend test setup, call, and teardown phase has a deadline. The gate
-also applies a 180-second process-tree deadline to every command, reports
-progress every 30 seconds, and self-tests descendant cleanup before running the
-suites. To run the deterministic gate followed by the opt-in live tests:
+Live infrastructure tests are opt-in:
 
 ```bash
 bash scripts/release-check.sh --full --with-external
 ```
 
-The external suite currently includes the live SQL warehouse comparison in
-`scripts/test_parallel.py`. It requires valid Databricks credentials and is not
-run in normal CI.
+Do not use the external tier in normal CI. It needs explicit credentials and
+currently includes live SQL warehouse comparison.
 
-Use the full tier in CI, nightly runs, and manual release audits. The fast tier
-does not replace that coverage; it removes broad suites from repetitive mirror
-and deploy operations while preserving checks that can make publishing unsafe.
+## Public-source equivalent
+
+The public mirror intentionally omits internal release/mirror tooling. Public
+contributors can run the source-level equivalent:
+
+```bash
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install -e '.[dev]'
+python -m ruff check server
+python -m pytest -m 'not (external or integration)' server/tests
+
+cd client
+bun install --frozen-lockfile --ignore-scripts
+bun run lint
+bun run typecheck
+bun run test:unit
+rm -rf ../.release-static
+bun run build:release -- --outDir ../.release-static
+diff -qr ../static ../.release-static
+cd ..
+rm -rf .release-static
+```
+
+The project pins Bun in `client/package.json`. Use that version. A different
+package manager is not a release-equivalent check.
+
+## Focused documentation contract
+
+For documentation-only changes:
+
+```bash
+python -m pytest \
+  server/tests/test_docs_contract.py \
+  server/tests/test_release4_runtime_docs.py \
+  server/tests/test_release_hygiene.py
+```
+
+These checks validate local links, canonical repository/support URLs, release
+date, nine-aggregate inventory, current settings labels, role/privacy/retention
+contracts, stale-document navigation, and the known architecture PDF blocker.
+
+## Post-deploy
+
+After the source gate passes, follow
+[post-deploy-smoke-check.md](post-deploy-smoke-check.md). Record the deployed
+commit, `RUNNING` state, app URL, readiness, warehouse, aggregate count,
+optional degradation, and rollback commit.
+
+The internal repository is the source of truth. Maintainers commit the built
+artifact once, push `origin/main`, and run `sync-mirror.sh`. Never push the
+public remote manually or rebuild at mirror time.

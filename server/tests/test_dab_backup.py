@@ -14,7 +14,7 @@ def test_dab_is_an_explicit_backup_not_the_primary_deployment():
     assert "backup:" in bundle
     assert "default: true" not in bundle
     assert "cost-observability-backup" in bundle
-    assert "Deploy from Git remains the primary deployment path." in readme
+    assert "Deploy from Git is the supported primary path for v1." in readme
 
 
 def test_dab_reuses_the_runtime_and_injects_one_storage_location():

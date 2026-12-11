@@ -15,7 +15,7 @@ Browser / React 19          FastAPI application          Databricks SQL Warehous
                                                                 │ read / write
                                               ┌─────────────────┴──────────────────┐
                                               │ App-managed Delta layer            │
-                                              │  8 aggregates · response cache     │
+                                              │  9 aggregates · response cache     │
                                               │  settings + refresh state          │
                                               ├────────────────────────────────────┤
                                               │ Governed sources (reads only)      │
@@ -58,7 +58,7 @@ Browser / React 19          FastAPI application          Databricks SQL Warehous
 
 ## Refresh paths
 
-**Scheduled aggregate refresh** — nightly by default (weekly/monthly selectable): scheduler acquires the shared refresh lock → the service principal incrementally `MERGE`s recent source partitions into the eight Delta aggregates → watermarks & history persist, unified source views rebuild, response caches invalidate.
+**Scheduled aggregate refresh** — nightly by default (weekly/monthly selectable): scheduler acquires the shared refresh lock → the service principal incrementally `MERGE`s recent source partitions into the nine Delta aggregates → watermarks & history persist, unified source views rebuild, response caches invalidate.
 
 **Administrator full rebuild** — Settings → Data & tables → Rebuild: admin check → locked background rebuild queued → every aggregate recreated from the configured history window → progress written to refresh state/history; all query & response caches cleared on completion.
 

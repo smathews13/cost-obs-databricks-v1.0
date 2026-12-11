@@ -3,6 +3,10 @@
 > **Not Official Databricks Software**
 > This application is maintained by Databricks field engineering and is not an official Databricks product. It is not covered by Databricks Support SLAs.
 
+> **Legacy line**
+> v1.2 remains supported for existing deployments and as a migration source.
+> New deployments should evaluate [Cost Observability v2](https://github.com/smathews13/cost-obs-databricks-v2.0).
+
 ## v1.2 — 2026-08-27
 
 ### Outcomes

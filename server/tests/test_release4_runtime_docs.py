@@ -240,7 +240,7 @@ def test_canonical_docs_use_current_settings_labels_and_valid_local_links():
         "Settings → Access",
     ):
         assert stale_label not in combined
-    assert "Settings → Permissions & Access" in combined
+    assert "Settings → Identity & Permissions" in combined
     assert "Settings → Data & tables" in combined
     assert "sql user-authorization scope" in combined.lower()
     assert "committed `static/`" in combined

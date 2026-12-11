@@ -11,7 +11,7 @@ anyio==4.12.1
     #   watchfiles
 cachetools==5.5.2
     # via cost-observability-control
-certifi==2026.1.4
+certifi==2026.11.20
     # via
     #   httpcore
     #   httpx

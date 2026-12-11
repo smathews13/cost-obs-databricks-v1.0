@@ -1,161 +1,313 @@
-# Cost Observability & Control — Deployment Guide
+# Cost Observability v1 deployment guide
 
-First-time deployment from Git using Databricks Apps. Estimated time: **15–20 minutes**.
+This is the canonical operator guide for v1.2, released **2026-08-27**.
+v1 is a legacy but supported deployment and migration source. For new
+Labs-oriented installations, start with
+[Cost Observability v2](https://github.com/smathews13/cost-obs-databricks-v2.0).
 
----
+## Support boundary
 
-## Requirements
+Deploy from Git is v1's supported primary path. The backup DAB is a recovery
+option when Git deployment is unavailable; it is not the normal install or
+upgrade mechanism.
+
+This app is field-engineering software, not an official Databricks product and
+not covered by Databricks Support SLAs. Report app defects in the canonical
+[v1 issue tracker](https://github.com/smathews13/cost-obs-databricks-v1.0/issues).
+Engage your Databricks account team for deployment help. Open a Databricks
+Support case only for a Databricks platform problem that also reproduces
+independently of this app.
+
+## Prerequisites
 
 ### Required
 
-| Requirement | Notes |
-|---|---|
-| Databricks workspace (Premium or above) | Apps must be enabled — contact your account team if not available |
-| Unity Catalog enabled | Required for materialized views and system table access |
-| System tables enabled | `system.billing.usage` and `system.billing.list_prices` must be accessible |
-| SQL warehouse | See recommendation below |
-| Workspace Admin role | Required to create the app and grant the service principal access |
-| Metastore Admin role (or access to one) | Required to run the system table grants during setup |
+- A Databricks workspace with Apps and Unity Catalog enabled.
+- A workspace administrator who can create the app and bind a SQL warehouse.
+- A metastore administrator who can grant the app service principal access to
+  Unity Catalog system tables.
+- `SELECT` on `system.billing.usage` and `system.billing.list_prices`.
+- A dedicated Unity Catalog catalog and schema for the app's managed tables.
+  Do not use the reserved `main.cost_obs` target.
+- A SQL warehouse bound with resource key `sql-warehouse` and `CAN_USE`.
 
-### Warehouse recommendation
+Lakebase is **not** a v1 prerequisite. v1 persists roles, settings, refresh
+history, caches, and aggregates in Delta tables in the configured catalog and
+schema.
 
-Use a **Serverless SQL warehouse, Medium size**. Serverless warehouses start in seconds and are billed only while running queries — there is no idle cost. A Medium size handles the initial materialized view build comfortably and supports concurrent users on the dashboard.
+### Warehouse sizing
 
-A Pro or Classic warehouse also works, but cold-start times will be longer during setup.
+Use a Serverless **Large** SQL warehouse for production. The backend can issue
+14 or more parallel statements during bundle loads and initial aggregate
+creation. Serverless Medium or smaller can be adequate for a low-volume
+evaluation, but it is below the runtime recommendation and is more likely to
+hit cold-start or concurrent-query timeouts. Pro or Classic warehouses work,
+with slower startup and rebuild behavior.
 
-### Optional (enhances functionality)
+The app binds an existing warehouse; uninstalling the app does not delete it.
 
-| Feature | What it enables |
-|---|---|
-| `system.query.history` access | SQL Warehousing tab — per-query cost attribution |
-| `system.compute.clusters` access | Job & cluster cost breakdown |
-| AWS Cost and Usage Reports (CUR 2.0) | Actual AWS infrastructure costs alongside DBU spend |
-| Azure Cost Management usage export | Actual Azure infrastructure costs alongside DBU spend |
-| Google Cloud Billing standard export + BigQuery federation | Net Google Cloud infrastructure costs alongside DBU spend |
+### Optional sources
 
----
+Optional grants enable additional views:
 
-## Step 1 — Create the App from Git
+- `system.query.history`: SQL attribution, statement previews, and rightsizing
+- `system.compute.clusters`: compute names and breakdowns
+- `system.compute.warehouses` and `system.compute.warehouse_events`: warehouse
+  metadata and optimization signals
+- `system.lakeflow.jobs`, `system.lakeflow.pipelines`, and
+  `system.lakeflow.job_run_timeline`: workflow names and KPIs
+- `system.serving.served_entities`: model-serving metadata
+- `system.access.workspaces_latest`: human-readable workspace names
+- `system.billing.account_prices`: optional account-price mode where available
 
-1. In your Databricks workspace, open the left sidebar and click **Apps**.
-2. Click **Create app**.
-3. Select **Import from Git** and enter the repository URL:
-   ```
+AWS CUR 2.0, Azure Cost Management Export, and Google Cloud Billing Export are
+optional. Without them, the Cloud Costs view still shows Databricks usage but
+does not claim cloud-currency actuals.
+
+## Install from Git
+
+1. In the workspace, open **Apps** and choose **Create app**.
+2. Select the Git repository source. If that option is absent, a workspace
+   administrator must enable the relevant Apps Git deployment preview.
+3. Use the canonical repository:
+
+   ```text
    https://github.com/smathews13/cost-obs-databricks-v1.0
    ```
-4. Leave the branch as `main`.
-5. Give the app a name — for example, `cost-observability` — and click **Create**.
 
-Databricks will clone the repository and prepare the app. This takes about a minute.
+4. Select branch `main` and create an app such as `cost-observability`.
+5. In the app's **Resources**, add the production SQL warehouse:
+   - permission: **Can use**
+   - resource key: `sql-warehouse`
+6. Do not add a SQL user-authorization scope. SQL execution is
+   service-principal-only.
+7. Deploy and wait for the app status to become **Running**.
 
----
+Deployment installs Python dependencies, starts FastAPI, and serves the
+committed `static/` frontend. It does not install frontend dependencies or
+build the browser bundle.
 
-## Step 2 — Add the SQL Warehouse Resource
+## First-run setup
 
-The app reads the warehouse ID from a managed resource — this avoids hardcoding credentials in configuration.
+Open the app and complete the setup wizard:
 
-1. In the app configuration screen, scroll to **Resources** and click **+ Add resource**.
-2. Select **SQL warehouse**.
-3. Choose your Serverless Medium warehouse from the dropdown.
-4. Set the permission to **Can use**.
-5. Leave the resource key as `sql-warehouse` (the app expects this exact key).
-6. Click **Add**.
+1. Select or create a dedicated catalog and schema.
+2. Review readiness for the bound warehouse and core system tables.
+3. Copy the generated grant SQL and run it as the indicated metastore
+   administrator. The SQL targets the current app service principal.
+4. Re-check readiness.
+5. Build the managed tables.
+6. Select the allowed workspace pool if it was not supplied at deployment.
 
-> The warehouse ID is injected automatically as `DATABRICKS_WAREHOUSE_ID`. You do not need to set this manually.
+The app creates nine aggregates:
 
----
+- `daily_usage_summary`
+- `daily_product_breakdown`
+- `daily_workspace_breakdown`
+- `sql_tool_attribution`
+- `daily_query_stats`
+- `dbsql_cost_per_query`
+- `daily_tag_summary`
+- `daily_tag_coverage_summary`
+- `daily_apps_summary`
 
-## Step 3 — Review Optional Environment Variables
+The app also creates durable state/cache tables in the same schema. The
+dashboard uses live fallbacks where implemented while optional aggregates are
+building or unavailable.
 
-The bound warehouse is the only required deployment-time resource. Leave the app-managed table location unset unless you deliberately need to preconfigure it; the first-run setup wizard collects and validates the catalog and schema.
+After setup, ongoing access repair is under **Settings → Identity &
+Permissions**; table status, refresh, rebuild, and cleanup are under
+**Settings → Data & tables**.
 
-| Variable | Required | Description |
-|---|---|---|
-| `COST_OBS_CATALOG` | No | Optional preconfigured Unity Catalog catalog for managed tables — must be dedicated, not `main` |
-| `COST_OBS_SCHEMA` | No | Optional preconfigured schema for managed tables (for example, `cost_obs_app`) |
-| `COST_OBS_WORKSPACES` | No | Comma-separated workspace IDs to restrict the dashboard |
-| `AZURE_COST_CATALOG` | Azure actual costs only | Unity Catalog catalog containing the curated Azure usage export |
-| `AZURE_COST_SCHEMA` | Azure actual costs only | Schema containing the Azure `actuals_gold` table |
-| `AZURE_SUBSCRIPTION_ID` | No | Optional subscription ID shown in the Azure account banner |
-| `GCP_COST_CATALOG` | GCP actual costs only | Unity Catalog BigQuery foreign catalog containing the raw billing export |
-| `GCP_COST_SCHEMA` | GCP actual costs only | BigQuery billing-export dataset exposed as a foreign schema |
-| `GCP_COST_TABLE` | When multiple exports exist | Exact suffixed `gcp_billing_export_v1_*` standard export table |
+## Deployment-time overrides
 
-> **Important:** Do not use `main` as the catalog or `cost_obs` as the schema with the `main` catalog. These are reserved defaults. The app will refuse to create tables there. Use a dedicated catalog (e.g. `my_company_catalog`) and a descriptive schema name.
+The setup wizard is preferred. Set these only when the deployment must be
+preconfigured:
 
-The setup wizard validates the selected location and creates the catalog/schema when the app service principal has the necessary permissions. Otherwise it provides administrator remediation. Do not add a SQL user-authorization scope: SQL execution is service-principal-only.
+| Variable | Purpose |
+|---|---|
+| `COST_OBS_CATALOG` | Dedicated app-managed catalog |
+| `COST_OBS_SCHEMA` | Dedicated app-managed schema |
+| `COST_OBS_WORKSPACES` | Comma-separated allowed workspace IDs |
+| `AWS_COST_CATALOG`, `AWS_COST_SCHEMA` | AWS `actuals_gold` location |
+| `AZURE_COST_CATALOG`, `AZURE_COST_SCHEMA` | Azure `actuals_gold` location |
+| `GCP_COST_CATALOG`, `GCP_COST_SCHEMA`, `GCP_COST_TABLE` | Raw standard Google Cloud Billing export exposed through BigQuery federation |
+| `COST_OBS_FEEDBACK_GITHUB_URL` | Optional HTTPS GitHub issue-form override |
 
----
+Environment changes require a redeploy. Never commit customer identifiers,
+workspace IDs, tokens, credentials, webhook secrets, or personal support
+targets.
 
-## Step 4 — Deploy
+## Access model
 
-Click **Deploy** in the top-right corner. Databricks will:
+Two independent authorization layers apply:
 
-- Install Python dependencies
-- Start the application server
-- Serve the committed `static/` frontend artifact
+1. **Databricks App ACLs** determine who can open the app. Manage these in the
+   Databricks Apps resource permissions.
+2. **In-app roles** determine what an authenticated app user can change.
+   - **Consumer:** view dashboards and basic settings information.
+   - **Admin:** Consumer access plus shared settings, role, source, alert,
+     rebuild, setup, and experimental mutations.
+   - **Owner:** the durable initial Admin; cannot be demoted or removed.
 
-Deployment typically takes 2–4 minutes. When the status shows **Running**, click the app URL to open it.
+An authenticated user omitted from the in-app list defaults to Consumer.
+Adding or removing an in-app Consumer does **not** grant or revoke the
+Databricks App ACL. To deny app access, change the Databricks App ACL.
 
----
+All warehouse SQL runs as the app service principal. User identity forwarded by
+Databricks Apps is used for application authorization only.
 
-## Step 5 — Complete the Setup Wizard
+## Privacy and data classification
 
-On first open, the app will show a **Setup Wizard** that walks through everything in order. Follow it from top to bottom — you do not need to navigate into Settings manually.
+Treat the app as sensitive cost and operational telemetry:
 
-### What the wizard does
+- billing identity fields can contain employee or service-principal names;
+- `dbsql_cost_per_query` stores `executed_by` and full `statement_text` from
+  `system.query.history`;
+- statement text can contain literals, object names, comments, and business
+  context;
+- optional SCIM enrichment exposes group membership;
+- optional cloud exports contain account and infrastructure metadata.
 
-#### Step 1 — Grant system table access
+v1 has no global identity/query-text masking mode. Export anonymization is an
+export-time option and does not redact the UI or managed Delta tables. Limit
+Databricks App ACLs, warehouse access, and Unity Catalog access to approved
+users. Do not share the app-managed schema broadly.
 
-The wizard generates the exact SQL required to give the app's service principal access to Databricks system tables, the selected catalog/schema, and the bound warehouse. It shows you the grant bundle and a **Re-check** button.
+## Retention
 
-1. Copy the SQL displayed in the wizard.
-2. Run it in a notebook or the SQL editor **as a Metastore Admin** (system table grants require metastore-level privileges).
-3. Click **Re-check** in the wizard. The status will turn green when grants are confirmed.
+- Aggregate and per-query history defaults to **180 days**.
+- Admins can choose 180, 365, 730, or 1,095 days in the refresh schedule.
+  Changing the window triggers a full rebuild.
+- Interactive API date ranges are capped at **six calendar months**, even when
+  more aggregate history is retained.
+- In-process SQL cache entries expire after two hours. Shared response-cache
+  rows carry endpoint-specific expirations and are deleted opportunistically.
+- Settings, roles, source configuration, and refresh history persist until an
+  administrator changes them or the app-managed schema is removed.
+- Source system tables and cloud exports follow their own platform retention;
+  v1 does not alter source retention.
 
-You do not need to write your own grant SQL — use exactly what the wizard generates, since it targets the correct service principal name for your deployment.
+There is no automated legal hold or independent backup of app-managed state.
+If those are required, back up the dedicated schema through your normal Unity
+Catalog/Delta controls before upgrade or uninstall.
 
-#### Step 2 — Build the app tables
+## Verify the release and deployment
 
-Once grants pass, the wizard will prompt you to build the pre-aggregated tables used by the dashboard. Click **Build** and wait for completion. This runs in the background on your warehouse and typically takes 3–8 minutes depending on data volume.
+Before deploying a commit, run from a clean source checkout:
 
-The dashboard will show live data as soon as the build completes. You do not need to leave the wizard open — you can close the browser and return when the build is done.
+```bash
+bash scripts/release-check.sh --full
+```
 
-> **Re-running after initial setup:** If you ever need to re-apply grants or rebuild tables (for example, after adding a new workspace), use **Settings → Permissions & Access** and **Settings → Data & tables** respectively. These are the management surfaces for ongoing operations — the wizard is only shown on first run.
+After deployment, use the runnable API and UI checks in
+[post-deploy-smoke-check.md](post-deploy-smoke-check.md). At minimum, verify:
 
----
+- Apps reports `RUNNING`;
+- `/api/health` responds;
+- readiness reports the warehouse and core tables ready;
+- the DBU Overview contains expected nonzero account data;
+- optional missing grants show unavailable states rather than fabricated zeroes.
 
-## Step 6 — Verify
+## Upgrade v1
 
-Open the main dashboard. You should see:
+For v1.0 or v1.1:
 
-- **DBU Overview** tab loading spend data for the last 30 days
-- **Billing** tab showing SKU-level breakdown
-- A green ready state in **Settings → Data & tables**
+1. Record the deployed commit and current app-managed catalog/schema.
+2. Run the full release gate on the target commit.
+3. Redeploy the existing app from Git.
+4. Complete the post-deploy smoke check.
+5. Build any newly introduced aggregates from **Settings → Data & tables**.
 
-If any tab shows a warning, use **Settings → Permissions & Access** for warehouse/system-table access or **Settings → Data & tables** for managed-table status and rebuilds.
+Do not delete and recreate the app for a normal upgrade; recreation changes the
+service principal and requires new grants.
 
----
+## Roll back v1
 
-## Minimum access for end users
+Rollback changes code, not source-system data:
 
-Databricks Apps authenticates the browser session, while all SQL runs as the app service principal. To manage app-level viewer and administrator roles:
+1. Preserve the failing deployment's commit and logs.
+2. Point the Git deployment at a tested rollback branch containing the previous
+   known-good commit, or revert the release commit on the deployment branch.
+3. Redeploy the existing app resource so its service principal remains stable.
+4. Run the smoke check.
 
-1. Go to **Settings → Permissions & Access**.
-2. Add users or groups.
+App-managed tables are shared across v1 deployments. A rollback is safe only
+when the older code supports the current table shapes. If a release changed
+managed schemas, restore the dedicated schema backup or rebuild aggregates from
+system tables. Settings and role changes made after the backup are not restored
+by a code rollback.
 
----
+## Migrate to v2
 
-## Troubleshooting
+v2 is the canonical product line. Start with the
+[v2 repository and deployment documentation](https://github.com/smathews13/cost-obs-databricks-v2.0).
+Treat migration as a separate deployment:
 
-| Symptom | Likely cause | Fix |
-|---|---|---|
-| Dashboard shows no data | System table grants not applied | **Settings → Permissions & Access** → re-run SP grants |
-| "Warehouse not found" on load | Warehouse resource not configured | Verify the `sql-warehouse` app resource binding |
-| Materialized view build fails | SP missing `CREATE SCHEMA` / `CREATE TABLE` on catalog | Grant `CREATE SCHEMA` and `CREATE TABLE` on your catalog to the SP |
-| SQL Warehousing tab missing | `system.query.history` not granted | Run the optional query history grant shown in **Settings → Permissions & Access** |
-| Setup wizard loops | Stale browser cache | Hard-refresh (`Cmd+Shift+R` / `Ctrl+Shift+R`) |
+1. Keep v1 running and record its catalog/schema and selected history window.
+2. Deploy v2 using its documented fresh/upgrade path.
+3. Run the v2 migration validation and compare row counts/cost totals.
+4. Cut users over only after data, roles, optional integrations, and rollback
+   criteria pass.
+5. Retain v1 read-only for the agreed rollback window, then uninstall it.
 
-## Release source flow
+Do not point v1 at Lakebase or assume its Delta settings become v2 state
+without the v2 migration tooling.
 
-The internal repository is the source of truth. A release first lands on internal `origin/main` with the committed `static/` artifact, then `sync-mirror.sh` derives, validates, and normally pushes the customer-safe public repository. Do not build the frontend during public synchronization or push `external` directly.
+## Uninstall and cleanup
+
+Deleting the Databricks App stops the runtime but intentionally leaves data and
+external resources. After the rollback window:
+
+1. Remove user access from the Databricks App and delete the app resource.
+2. Drop the dedicated app schema, or explicitly drop all nine aggregates,
+   app state/cache tables, and generated unified/source-row views.
+3. Revoke the deleted service principal's system-table, catalog/schema, and
+   warehouse grants where they remain visible.
+4. Delete any app-specific Delta Share/recipient configuration created for
+   cross-workspace aggregates.
+5. Remove app-specific environment variables and secrets.
+6. Keep or delete the bound SQL warehouse according to its ownership; v1 does
+   not own or automatically remove a pre-existing warehouse.
+7. Retain cloud billing exports unless they were created solely for this app.
+
+Dropping app-managed aggregates does not delete Databricks system-table data.
+
+## Known limitations
+
+- Legacy line; new feature development targets v2.
+- No Lakebase storage in v1.
+- No global UI masking for user identities or SQL statement text.
+- In-app roles do not restrict who can launch the app.
+- Interactive date ranges are limited to six calendar months.
+- Refresh, reports, and alerts rely on the app process; sleeping/restarting the
+  app can defer scheduled work.
+- Account-price support depends on availability of
+  `system.billing.account_prices`.
+- Optional source grants can make individual tabs partially unavailable.
+- Cross-workspace shared aggregates require compatible table contracts.
+- The checked-in architecture PDF cannot currently be regenerated
+  deterministically. It reports eight aggregates and a setup-user SQL path,
+  while the canonical Markdown and runtime report nine aggregates and
+  service-principal-only SQL. No PDF generator or source template is present,
+  so the PDF remains an explicitly stale release artifact until a reproducible
+  generator is added.
+
+## Backup DAB
+
+Use the `backup` target only when Deploy from Git is unavailable:
+
+```bash
+databricks bundle validate --strict -t backup --profile <profile> \
+  --var "warehouse_id=<warehouse-id>,catalog=<catalog>,schema=<schema>"
+
+databricks bundle deploy -t backup --profile <profile> \
+  --var "warehouse_id=<warehouse-id>,catalog=<catalog>,schema=<schema>"
+
+databricks bundle run cost_obs_backup -t backup --profile <profile> \
+  --var "warehouse_id=<warehouse-id>,catalog=<catalog>,schema=<schema>"
+```
+
+The backup app receives a different service principal. Apply the generated
+grants to that principal and keep its app name separate from the Git-managed
+app.

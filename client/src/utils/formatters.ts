@@ -143,8 +143,12 @@ export function formatBytesNoDecimal(bytes: number): string {
 }
 
 export function formatRowCount(rows: number): string {
+  // Rows, not bytes: a trillions step, so 5.46e14 rows reads "546.0 T" rather than "546,001 B".
+  if (rows >= 1_000_000_000_000) {
+    return `${(rows / 1_000_000_000_000).toFixed(1)} T`;
+  }
   if (rows >= 1_000_000_000) {
-    return `${Math.round(rows / 1_000_000_000).toLocaleString('en-US')} B`;
+    return `${(rows / 1_000_000_000).toFixed(1)} B`;
   }
   if (rows >= 1_000_000) {
     return `${(rows / 1_000_000).toFixed(1)} M`;
@@ -152,7 +156,7 @@ export function formatRowCount(rows: number): string {
   if (rows >= 1_000) {
     return `${(rows / 1_000).toFixed(1)} K`;
   }
-  return rows.toFixed(1);
+  return rows.toFixed(0);
 }
 
 /**

@@ -3685,6 +3685,10 @@ async def get_kpis_bundle(
         kpis_response["successful_runs"] = int(lakeflow_results[0].get("successful_runs") or 0)
         kpis_response["successful_runs_available"] = bool(lakeflow_results[0].get("result_state_available"))
         kpis_response["total_job_run_hours"] = int(lakeflow_results[0].get("total_run_hours") or 0)
+        # Job runs and the success rate share one definition: finished runs in system.lakeflow.job_run_timeline.
+        # The billing count was line items with a job_id, several per run, which put the rate near 27%.
+        if int(lakeflow_results[0].get("total_runs") or 0) > 0:
+            kpis_response["total_job_runs"] = int(lakeflow_results[0].get("total_runs") or 0)
 
     avg_daily_users_results = query_results.get("avg_daily_query_users")
     if avg_daily_users_results and len(avg_daily_users_results) > 0:
@@ -4940,23 +4944,22 @@ async def get_platform_kpi_trend(
         ORDER BY usage_date
         """
     elif kpi == "total_job_runs":
-        query = """
+        query = f"""
         SELECT
-          usage_date as date,
-          COUNT(*) as value
-        FROM system.billing.usage
-        WHERE usage_date >= :start_date
-          AND usage_date <= :end_date
-          AND usage_metadata.job_id IS NOT NULL
-          AND usage_quantity > 0
-        GROUP BY usage_date
-        ORDER BY usage_date
+          DATE(period_start_time) as date,
+          COUNT(DISTINCT CASE WHEN result_state IS NOT NULL THEN run_id END) as value
+        FROM system.lakeflow.job_run_timeline
+        WHERE period_start_time >= :start_date
+          AND period_start_time < DATE_ADD(CAST(:end_date AS DATE), 1)
+          {ws_clause}
+        GROUP BY DATE(period_start_time)
+        ORDER BY DATE(period_start_time)
         """
     elif kpi == "successful_runs":
         query = f"""
         SELECT
           DATE(period_start_time) as date,
-          COUNT(CASE WHEN result_state = 'SUCCEEDED' THEN 1 END) as value
+          COUNT(DISTINCT CASE WHEN result_state = 'SUCCEEDED' THEN run_id END) as value
         FROM system.lakeflow.job_run_timeline
         WHERE period_start_time >= :start_date
           AND period_start_time < DATE_ADD(CAST(:end_date AS DATE), 1)

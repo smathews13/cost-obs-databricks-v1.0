@@ -1121,7 +1121,6 @@ def test_query_user_cards_are_unavailable_when_managed_source_cannot_be_routed()
     ("kpi", "card_sql", "trend_sql"),
     [
         ("total_jobs", "COUNT(DISTINCT CASE WHEN usage_metadata.job_id IS NOT NULL", "COUNT(DISTINCT usage_metadata.job_id)"),
-        ("total_job_runs", "SUM(CASE WHEN usage_metadata.job_id IS NOT NULL THEN 1 ELSE 0 END)", "COUNT(*) as value"),
         ("active_notebooks", "COUNT(DISTINCT usage_metadata.cluster_id)", "COUNT(DISTINCT usage_metadata.cluster_id)"),
         ("models_served", "COUNT(DISTINCT CASE WHEN sku_name LIKE '%INFERENCE%'", "COUNT(DISTINCT usage_metadata.endpoint_name)"),
     ],
@@ -1205,3 +1204,19 @@ def test_removed_use_case_settings_are_discarded():
     assert "use-cases" not in cleaned["tab_visibility"]
     assert cleaned["tab_visibility"]["dbu"] is True
     assert cleaned["anonymize_users"] is True
+
+
+def test_job_runs_trend_counts_distinct_finished_runs_from_lakeflow():
+    # Job runs and the success rate share one definition: finished runs in system.lakeflow.job_run_timeline.
+    # The billing count (line items with a job_id) stays in BILLING_KPIS_FAST only as the fallback.
+    captured = []
+    with (
+        patch.object(billing, "delta_cache_get", return_value=None),
+        patch.object(billing, "delta_cache_put"),
+        patch.object(billing, "capture_cache_generation", return_value=db.CacheGeneration("trend:kpis:platform-kpi", 0)),
+        patch.object(billing, "_check_mv_available", return_value=False),
+        patch.object(billing, "execute_query", side_effect=lambda sql, *_args: captured.append(sql) or [{"date": "2026-08-01", "value": 1}]),
+    ):
+        asyncio.run(billing.get_platform_kpi_trend(kpi="total_job_runs", start_date="2026-08-01", end_date="2026-08-28", granularity="daily", workspace_ids="123"))
+    assert "system.lakeflow.job_run_timeline" in captured[0]
+    assert "COUNT(DISTINCT CASE WHEN result_state IS NOT NULL THEN run_id END) as value" in captured[0]

@@ -1001,9 +1001,9 @@ job_stats AS (
 ),
 job_run_stats AS (
   SELECT
-    COUNT(*) as total_runs,
+    COUNT(DISTINCT CASE WHEN result_state IS NOT NULL THEN run_id END) as total_runs,
     COUNT(result_state) > 0 as result_state_available,
-    COUNT(CASE WHEN result_state = 'SUCCEEDED' THEN 1 END) as successful_runs
+    COUNT(DISTINCT CASE WHEN result_state = 'SUCCEEDED' THEN run_id END) as successful_runs
   FROM system.lakeflow.job_run_timeline
   WHERE period_start_time >= :start_date
     AND period_start_time < DATE_ADD(CAST(:end_date AS DATE), 1)
@@ -1035,7 +1035,7 @@ SELECT
   q.total_bytes_read,
   q.total_compute_seconds,
   COALESCE(j.total_jobs, 0) as total_jobs,
-  COALESCE(j.total_job_runs, 0) as total_job_runs,
+  COALESCE(jr.total_runs, 0) as total_job_runs,
   COALESCE(jr.successful_runs, 0) as successful_runs,
   COALESCE(jr.result_state_available, FALSE) as result_state_available,
   COALESCE(j.unique_job_owners, 0) as unique_job_owners,
@@ -1237,9 +1237,9 @@ WITH billing_agg AS (
 ),
 job_run_stats AS (
   SELECT
-    COUNT(*) as total_runs,
+    COUNT(DISTINCT CASE WHEN result_state IS NOT NULL THEN run_id END) as total_runs,
     COUNT(result_state) > 0 as result_state_available,
-    COUNT(CASE WHEN result_state = 'SUCCEEDED' THEN 1 END) as successful_runs
+    COUNT(DISTINCT CASE WHEN result_state = 'SUCCEEDED' THEN run_id END) as successful_runs
   FROM system.lakeflow.job_run_timeline
   WHERE period_start_time >= :start_date
     AND period_start_time < DATE_ADD(CAST(:end_date AS DATE), 1)
@@ -1252,7 +1252,7 @@ SELECT
   0 as total_bytes_read,
   0 as total_compute_seconds,
   COALESCE(b.total_jobs, 0) as total_jobs,
-  COALESCE(b.total_job_runs, 0) as total_job_runs,
+  COALESCE(jr.total_runs, 0) as total_job_runs,
   COALESCE(jr.successful_runs, 0) as successful_runs,
   COALESCE(jr.result_state_available, FALSE) as result_state_available,
   COALESCE(b.unique_job_owners, 0) as unique_job_owners,
@@ -1355,8 +1355,9 @@ FROM (
 LAKEFLOW_JOB_STATS = """
 SELECT
   COUNT(result_state) > 0 as result_state_available,
-  COUNT(*) as total_runs,
-  COUNT(CASE WHEN result_state = 'SUCCEEDED' THEN 1 END) as successful_runs,
+  -- Runs, not hourly timeline slices (a run appears once per hour it spans; in-progress slices have no result).
+  COUNT(DISTINCT CASE WHEN result_state IS NOT NULL THEN run_id END) as total_runs,
+  COUNT(DISTINCT CASE WHEN result_state = 'SUCCEEDED' THEN run_id END) as successful_runs,
   COALESCE(SUM((unix_timestamp(period_end_time) - unix_timestamp(period_start_time)) / 3600.0), 0) as total_run_hours
 FROM system.lakeflow.job_run_timeline
 WHERE period_start_time >= :start_date

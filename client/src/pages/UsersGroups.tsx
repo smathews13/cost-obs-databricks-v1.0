@@ -1,3 +1,4 @@
+import { selectPowerUsers } from "../utils/powerUsers";
 import { useState, useEffect, useRef } from "react";
 import {
   BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer,
@@ -231,13 +232,7 @@ export default function UsersGroups({
   const daysDiff = startDate && endDate
     ? Math.round((new Date(endDate).getTime() - new Date(startDate).getTime()) / (1000 * 60 * 60 * 24)) + 1
     : 30;
-  const rankedUsers = [...topUsers]
-    .filter((user) => (user.total_spend ?? 0) > 0)
-    .sort((a, b) => b.total_spend - a.total_spend);
-  const powerUsers = rankedUsers.slice(
-    0,
-    rankedUsers.length > 0 ? Math.max(1, Math.ceil(rankedUsers.length * 0.1)) : 0,
-  );
+  const powerUsers = selectPowerUsers(topUsers, summary?.user_count);
   const powerUsersSpend = powerUsers.reduce((acc, u) => acc + (u.total_spend ?? 0), 0);
 
   // Stable anon index map: human users sorted by spend get User 1, User 2, …

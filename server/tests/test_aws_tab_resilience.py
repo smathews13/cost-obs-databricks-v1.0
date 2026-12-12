@@ -349,7 +349,5 @@ def test_live_price_queries_prefilter_usage_before_current_join():
         apps.APPS_SUMMARY,
         aiml.AIML_SUMMARY,
     ):
-        assert sql.index("WITH filtered_usage") < sql.index(
-            "LEFT JOIN system.billing.list_prices p"
-        )
+        assert sql.index("WITH filtered_usage") < sql.index("price_segments")
         assert "LEFT JOIN LATERAL" not in sql

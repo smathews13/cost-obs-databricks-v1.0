@@ -3203,6 +3203,10 @@ def execute_write(
     Delta tables auto-commit every DML statement; explicit commit() is not needed
     and may raise NotSupportedError on some connector versions.
     """
+    # Live queries price usage at the list price in effect when it happened.
+    from server.queries.pricing import rewrite_current_price_joins
+
+    query = rewrite_current_price_joins(query)
     start_time = time.time()
 
     def _run(force_sp: bool = False) -> int:
@@ -3317,6 +3321,10 @@ def execute_query(
         cache_tag: Optional tag for pattern-based cache invalidation (e.g. "use_case").
         no_cache: If True, skip cache read/write entirely (use for security-sensitive queries).
     """
+    # Live queries price usage at the list price in effect when it happened.
+    from server.queries.pricing import rewrite_current_price_joins
+
+    query = rewrite_current_price_joins(query)
     start_time = time.time()
 
     effective_max_rows = max(1, min(SQL_MAX_RESULT_ROWS, max_rows or SQL_MAX_RESULT_ROWS))

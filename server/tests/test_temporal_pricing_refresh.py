@@ -123,13 +123,19 @@ def test_live_queries_use_current_price_join_without_lateral():
                 priced_templates.append((module.__name__, name, value))
 
     assert priced_templates
+    from server.queries.pricing import rewrite_current_price_joins
+
     for module_name, name, sql in priced_templates:
+        # What actually runs: execute_query/execute_write apply this rewrite.
+        sql = rewrite_current_price_joins(sql)
         assert "/* TEMPORAL_LIST_PRICE_JOIN */" not in sql, (module_name, name)
         assert "LEFT JOIN LATERAL" not in sql, (module_name, name)
-        assert "LEFT JOIN system.billing.list_prices p" in sql, (module_name, name)
-        assert "u.sku_name = p.sku_name" in sql, (module_name, name)
-        assert "u.cloud = p.cloud" in sql, (module_name, name)
-        assert "p.price_end_time IS NULL" in sql, (module_name, name)
+        # Live queries use the effective-date segment join (plain joins, no LATERAL).
+        assert "price_segments" in sql and "segment_winners" in sql, (module_name, name)
+        assert "p.sku_name = u.sku_name" in sql, (module_name, name)
+        assert "p.cloud = u.cloud" in sql, (module_name, name)
+        assert "p.usage_unit = u.usage_unit" in sql, (module_name, name)
+        assert "p.price_end_time IS NULL" not in sql, (module_name, name)
 
 
 def test_materialized_view_build_and_merge_sql_remains_temporal():
@@ -378,3 +384,50 @@ def test_bounded_replacement_removes_missing_and_reclassified_rows_not_history()
     assert ("2025-02-10", "interactive") not in refreshed
     assert ("2025-02-11", "batch") not in refreshed
     assert ("2025-02-11", "streaming") in refreshed
+
+
+def test_literal_current_price_joins_are_rewritten_before_execution(monkeypatch):
+    from contextlib import contextmanager
+
+    from server import db
+
+    seen = []
+
+    class _Cursor:
+        description = []
+        rowcount = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def execute(self, query, params=None):
+            seen.append(query)
+
+        def fetchall(self):
+            return []
+
+        def fetchmany(self, *a, **k):
+            return []
+
+    class _Conn:
+        def cursor(self):
+            return _Cursor()
+
+    @contextmanager
+    def fake_connection(*_a, **_k):
+        yield _Conn()
+
+    monkeypatch.setattr(db, "get_connection", fake_connection)
+    legacy = (
+        "SELECT 1 FROM system.billing.usage u\n"
+        "LEFT JOIN system.billing.list_prices p\n  ON u.sku_name = p.sku_name\n"
+        "  AND u.cloud = p.cloud\n  AND p.price_end_time IS NULL"
+    )
+    try:
+        db.execute_query(legacy, no_cache=True)
+    except Exception:
+        pass
+    assert seen and all("price_segments" in q and "p.price_end_time IS NULL" not in q for q in seen)

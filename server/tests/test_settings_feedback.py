@@ -589,11 +589,12 @@ def test_cloud_provider_endpoint_detects_all_clouds(monkeypatch, host, expected)
     assert result["provider"] == expected
 
 
-def test_role_payloads_match_admin_route_policy():
+def test_role_payloads_match_admin_route_policy(monkeypatch):
+    monkeypatch.setenv("DATABRICKS_APP_NAME", "test-app")
     consumer_request = SimpleNamespace(
         headers={"X-Forwarded-Email": "viewer@example.com"}
     )
-    with patch.object(user, "_get_user_role", return_value="consumer"):
+    with patch("server.auth.get_user_role", return_value="consumer"):
         current_user = asyncio.run(user.get_current_user(consumer_request))
     assert current_user["capabilities"]["can_manage_settings"] is False
     assert current_user["capabilities"]["can_manage_data"] is False
@@ -632,14 +633,10 @@ def test_role_payloads_match_admin_route_policy():
     assert permissions["role_capabilities"]["consumer"]["can_manage_users"] is False
 
 
-def test_empty_admin_list_is_bootstrap_only_not_implicit_admin():
+def test_empty_admin_list_is_bootstrap_only_not_implicit_admin(monkeypatch):
+    monkeypatch.setenv("DATABRICKS_APP_NAME", "test-app")
     request = SimpleNamespace(headers={"X-Forwarded-Email": "new-user@example.com"})
-    auth._permission_cache = auth.PermissionSnapshot(
-        state=auth.PermissionState.BOOTSTRAPPABLE,
-        admins=(),
-        consumers=(),
-        loaded_at=__import__("time").monotonic(),
-    )
+    monkeypatch.setattr(auth, "_load_permission_snapshot_from_store", lambda: auth._snapshot_from_rows([]))
     with pytest.raises(HTTPException) as exc:
         settings._require_admin(request)
     assert exc.value.status_code == 403

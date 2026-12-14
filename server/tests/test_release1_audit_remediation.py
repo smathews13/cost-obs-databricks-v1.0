@@ -28,28 +28,28 @@ class _Request:
 
 
 @pytest.fixture(autouse=True)
-def _reset_auth_state(monkeypatch):
+def _reset_auth_state(monkeypatch, tmp_path):
     monkeypatch.delenv("COST_OBS_ENV", raising=False)
     monkeypatch.delenv("COST_OBS_LOCAL_USER", raising=False)
-    auth.reset_permission_cache()
-    yield
-    auth.reset_permission_cache()
+    monkeypatch.setenv("DATABRICKS_APP_NAME", "test-app")
+    monkeypatch.setenv("INSTALLER_EMAIL", "installer@example.com")
+    monkeypatch.setattr(setup, "SETUP_DONE_FILE", str(tmp_path / "done.json"))
+    monkeypatch.setattr("server.db.read_dbfs_setup_complete", lambda: False)
+    monkeypatch.setattr(auth, "_load_permission_snapshot_from_store", _configured_snapshot)
 
 
-def _configured_snapshot(*, age: float = 0.0) -> auth.PermissionSnapshot:
+def _configured_snapshot() -> auth.PermissionSnapshot:
     return auth.PermissionSnapshot(
         state=auth.PermissionState.CONFIGURED,
         admins=("admin@example.com",),
         consumers=("consumer@example.com",),
-        loaded_at=time.monotonic() - age,
+        loaded_at=time.monotonic(),
     )
 
 
 def test_permission_outage_after_configured_state_fails_closed():
-    auth._permission_cache = _configured_snapshot(
-        age=auth._PERMISSION_LKG_MAX_AGE_SECONDS + 1
-    )
     request = _Request(headers={"X-Forwarded-Email": "admin@example.com"})
+    assert auth.require_admin_sync(request) == "admin@example.com"
     with patch.object(
         auth,
         "_load_permission_snapshot_from_store",
@@ -60,17 +60,15 @@ def test_permission_outage_after_configured_state_fails_closed():
     assert exc.value.status_code == 503
 
 
-def test_bounded_lkg_never_promotes_consumer_during_outage():
-    auth._permission_cache = _configured_snapshot(age=90)
+def test_outage_does_not_reuse_a_consumer_role():
     request = _Request(headers={"X-Forwarded-Email": "consumer@example.com"})
+    assert asyncio.run(auth.get_user_role(request)) == "consumer"
     with patch.object(
         auth,
         "_load_permission_snapshot_from_store",
         side_effect=RuntimeError("delta offline"),
     ):
-        with pytest.raises(HTTPException) as exc:
-            auth.require_admin_sync(request)
-    assert exc.value.status_code == 403
+        assert asyncio.run(auth.get_user_role(request)) == "restricted"
 
 
 def test_trusted_identity_required_for_bootstrap():
@@ -80,6 +78,7 @@ def test_trusted_identity_required_for_bootstrap():
 
 
 def test_local_identity_fallback_requires_explicit_mode(monkeypatch):
+    monkeypatch.delenv("DATABRICKS_APP_NAME")
     monkeypatch.setenv("COST_OBS_LOCAL_USER", "dev@example.com")
     with pytest.raises(HTTPException):
         auth.request_identity(_Request())
@@ -122,13 +121,13 @@ def test_first_run_rejects_a_different_verified_owner(tmp_path):
         with pytest.raises(HTTPException) as exc:
             asyncio.run(auth.bootstrap_admin_atomic(request))
 
-    assert exc.value.status_code == 409
+    assert exc.value.status_code == 403
 
 
 def test_provisional_owner_can_save_initial_storage(tmp_path):
     owner_file = tmp_path / "provisional_setup_owner.json"
     owner_file.write_text('{"email": "installer@example.com"}')
-    request = _Request()
+    request = _Request(headers={"X-Forwarded-Email": "installer@example.com"})
     with (
         patch.object(auth, "_PROVISIONAL_SETUP_OWNER_FILE", str(owner_file)),
         patch.object(
@@ -149,7 +148,7 @@ def test_provisional_owner_can_save_initial_storage(tmp_path):
         patch.object(
             auth,
             "bootstrap_admin_atomic_sync",
-            side_effect=RuntimeError("schema does not exist yet"),
+            side_effect=RuntimeError("SCHEMA_NOT_FOUND"),
         ),
     ):
         email = asyncio.run(auth.require_setup_admin(request))
@@ -238,7 +237,6 @@ def test_every_setup_mutation_rejects_consumer():
     app = FastAPI()
     app.include_router(setup.router, prefix="/api/setup")
     client = TestClient(app)
-    auth._permission_cache = _configured_snapshot()
     headers = {"X-Forwarded-Email": "consumer@example.com"}
     mutations = [
         ("POST", "/api/setup/complete"),
@@ -286,7 +284,6 @@ def test_diagnostics_reject_consumer(method, path):
     app = FastAPI()
     app.include_router(health.router, prefix="/api")
     client = TestClient(app)
-    auth._permission_cache = _configured_snapshot()
     response = client.request(
         method,
         path,
@@ -303,7 +300,6 @@ def test_admin_diagnostic_response_redacts_deployment_details(monkeypatch):
         headers={"X-Forwarded-Email": "admin@example.com"},
         method="GET",
     )
-    auth._permission_cache = _configured_snapshot()
     with patch("server.db.get_host_url", return_value="https://secret.example.com"):
         response = asyncio.run(health.debug_env(request))
     serialized = str(response).lower()

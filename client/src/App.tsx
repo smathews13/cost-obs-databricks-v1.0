@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo, useRef, useCallback, lazy, Suspense } from "react";
+import { createPortal } from "react-dom";
 import { flushSync } from "react-dom";
 import {
   QueryClient,
@@ -27,6 +28,7 @@ import {
   type ExportSections,
 } from "@/utils/exportDemand";
 import { PricingProvider } from "@/context/PricingContext";
+import { RefreshRoleContext } from "@/context/refreshRole";
 import { usePricing } from "@/context/pricingState";
 import { SpNameMapContext } from "@/utils/identity";
 import { Footer } from "@/components/Footer";
@@ -311,7 +313,7 @@ export function DashboardTabNavigation({
   );
 }
 
-const queryClient = new QueryClient({
+const createReportQueryClient = () => new QueryClient({
   defaultOptions: {
     queries: {
       staleTime: 30 * 60 * 1000, // 30 minutes - data doesn't change often
@@ -326,7 +328,8 @@ const queryClient = new QueryClient({
 interface User {
   email: string;
   name: string;
-  role?: "admin" | "consumer";
+  role: "admin" | "consumer" | "restricted";
+  capabilities: { can_view_dashboards: boolean };
 }
 
 const RAIL_STATUS_BADGE_CLASS = "rail-status-badge relative inline-flex h-[22px] w-[104px] min-w-0 shrink-0 items-center justify-center gap-[3px] overflow-hidden rounded-[4px] bg-green-500/20 px-[6px] text-[10px] font-bold leading-[10px] text-green-200";
@@ -561,7 +564,14 @@ function SpGrantsBanner({ onOpenSettings }: { onOpenSettings: () => void }) {
   );
 }
 
-function Dashboard() {
+interface ReportProps {
+  user: User;
+  setupIncomplete: boolean;
+  onResumeSetup: () => void;
+  onMarkComplete: () => void;
+}
+
+function Dashboard({ user, setupIncomplete, onResumeSetup, onMarkComplete }: ReportProps) {
   useKeepAlive();
   const rqClient = useQueryClient();
   const tabFetching = useTabFetchingMap();
@@ -731,19 +741,6 @@ function Dashboard() {
     });
   }, [runtimeSettings]);
 
-  // true = show wizard, false = show dashboard.
-  // True until /api/setup/status resolves: blocks the dashboard from rendering.
-  // Skip for returning users (local cache says done) so they never see a loading gate.
-  const [setupCheckPending, setSetupCheckPending] = useState<boolean>(
-    () => localStorage.getItem("coc-setup-complete") !== "true" &&
-          sessionStorage.getItem("coc-setup-complete") !== "true"
-  );
-  const [showSetupWizard, setShowSetupWizard] = useState<boolean>(false);
-  // Set when user closes wizard without completing: shows the incomplete banner on dashboard.
-  const [setupIncomplete, setSetupIncomplete] = useState(false);
-  // Stored so onLaunchWizard can abort the in-flight status check and prevent it from
-  // overriding the manually-triggered wizard with a stale "ready" response.
-  const setupStatusAbortRef = useRef<AbortController | null>(null);
   const [explicitRefreshingTab, setExplicitRefreshingTab] = useState<ViewTab | null>(null);
   const [refreshErrors, setRefreshErrors] = useState<Partial<Record<ViewTab, string>>>({});
   const handleTabRefresh = async () => {
@@ -855,65 +852,6 @@ function Dashboard() {
     await handleSourceApplied([]);
   }, [handleSourceApplied]);
 
-  // On every load, verify setup status with the server.
-  // 60s timeout: allows for cold App pod start.
-  useEffect(() => {
-    const controller = new AbortController();
-    setupStatusAbortRef.current = controller;
-    const timeout = setTimeout(() => controller.abort(), 60_000);
-    const prevCompleted = () =>
-      localStorage.getItem("coc-setup-complete") === "true" ||
-      sessionStorage.getItem("coc-setup-complete") === "true";
-
-    fetch("/api/setup/status", { signal: controller.signal })
-      .then((r) => r.json())
-      .then(async (status) => {
-        clearTimeout(timeout);
-        if (status?.status === "ready") {
-          localStorage.setItem("coc-setup-complete", "true");
-          sessionStorage.setItem("coc-setup-complete", "true");
-          setShowSetupWizard(false);
-        } else if (status?.status === "setup_required") {
-          // Only show wizard on a definitive "setup_required": not on transient states
-          // like "initializing". Avoids wizard flash during cold start or mid-build polling.
-          // The server is authoritative. A browser flag can survive a redeploy
-          // that replaced the app identity or its managed tables, so it must not
-          // suppress a newly-required setup run.
-          localStorage.removeItem("coc-setup-complete");
-          sessionStorage.removeItem("coc-setup-complete");
-          // The durable administrator claim must happen before any setup
-          // mutation. The server verifies the forwarded Apps OAuth identity
-          // and atomically allows only the first caller to claim ownership.
-          const bootstrap = await fetch("/api/setup/bootstrap-admin", {
-            method: "POST",
-            signal: controller.signal,
-          });
-          setShowSetupWizard(bootstrap.ok);
-        }
-        setSetupCheckPending(false);
-        // "initializing" and other transient states: no wizard change, but unblock dashboard
-      })
-      .catch(() => {
-        clearTimeout(timeout);
-        setSetupCheckPending(false);
-        // Network error, timeout, or non-JSON: trust local cache rather than flashing wizard.
-        if (!prevCompleted()) {
-          setShowSetupWizard(true);
-        }
-      });
-
-    return () => { clearTimeout(timeout); controller.abort(); };
-  }, []);
-
-  const handleSetupComplete = () => {
-    localStorage.setItem("coc-setup-complete", "true");
-    sessionStorage.setItem("coc-setup-complete", "true");
-    // Mark setup complete server-side (survives page refresh, cleared on redeploy)
-    fetch("/api/setup/complete", { method: "POST" }).catch(() => {});
-    setShowSetupWizard(false);
-    rqClient.invalidateQueries();
-  };
-
   // On first load after each new deploy, reset all info banner minimize flags so users
   // see best-practice guidance at least once. After that, their collapse preference persists.
   useEffect(() => {
@@ -979,15 +917,6 @@ function Dashboard() {
       return () => mq.removeEventListener("change", apply);
     }
   }, [appSettings.theme]);
-
-  const { data: user } = useQuery<User>({
-    queryKey: ["user"],
-    queryFn: async () => {
-      const response = await fetch("/api/user/me");
-      if (!response.ok) throw new Error("Failed to fetch user");
-      return response.json();
-    },
-  });
 
   const { data: accountInfo } = useAccountInfo();
 
@@ -1672,12 +1601,11 @@ function Dashboard() {
     ? wsFilterList.filter((workspace) => includeHistoricalWorkspaces || !workspace.historical).length
     : undefined;
 
-  // Service-principal display-name map: refetches after 10 min so if the first
-  // SCIM call missed (e.g. permission granted later, backend was in cold-start),
-  // consumers recover without a hard refresh.
+  // The server only exposes the identity directory to administrators.
   const { data: spListData } = useQuery<{ map: Record<string, string> }>({
     queryKey: ["user", "service-principals"],
     queryFn: () => fetch("/api/user/service-principals").then(r => r.json()),
+    enabled: user.role === "admin",
     staleTime: 10 * 60 * 1000,
   });
   // Memoize so consumers of SpNameMapContext get a stable reference while
@@ -1830,26 +1758,6 @@ function Dashboard() {
     await downloadArchitecturePdf();
   };
 
-  if (showSetupWizard) {
-    return (
-      <div className="flex min-h-screen items-center justify-center" style={{ backgroundColor: C.oatPage }}>
-        <SetupWizard
-          onComplete={handleSetupComplete}
-          onClose={() => { setShowSetupWizard(false); setSetupIncomplete(true); }}
-        />
-      </div>
-    );
-  }
-
-  if (setupCheckPending) {
-    return (
-      <div className="flex min-h-screen flex-col items-center justify-center gap-4" style={{ backgroundColor: C.oatPage }}>
-        <Spinner size="md" />
-        <p className="text-sm font-medium" style={{ color: C.ink }}>Checking setup status…</p>
-      </div>
-    );
-  }
-
   if (
     warehouseStatus?.status === "unavailable"
     && shouldGateDashboard(warehouseStatus.status, warehouseEverWarm, rebuildInProgress)
@@ -1900,23 +1808,14 @@ function Dashboard() {
           </div>
           <div className="flex shrink-0 items-center gap-2">
             <button
-              onClick={() => {
-                // Manually mark setup complete (tables already exist: e.g. the flag
-                // was lost after a redeploy). Dismisses the banner without a rebuild.
-                setSetupIncomplete(false);
-                fetch("/api/setup/mark-complete", { method: "POST" }).catch(() => {});
-              }}
+              onClick={onMarkComplete}
               className="rounded-md border border-orange-300 px-3 py-1.5 text-xs font-medium text-orange-800 hover:bg-orange-100 transition-colors"
               title="Mark setup complete without rebuilding: use when the tables already exist"
             >
               Mark complete
             </button>
             <button
-              onClick={() => {
-                setSetupIncomplete(false);
-                fetch("/api/setup/rerun", { method: "POST" }).catch(() => {});
-                setShowSetupWizard(true);
-              }}
+              onClick={onResumeSetup}
               className="rounded-md px-3 py-1.5 text-xs font-semibold text-white transition-colors"
               style={{ backgroundColor: C.lava }}
             >
@@ -2047,7 +1946,7 @@ function Dashboard() {
                   </svg>
                   <span className="hidden min-[1100px]:inline">Export</span>
                 </button>
-                <button
+                {user.role === "admin" && <button
                   type="button"
                   onClick={() => setShowSettings(true)}
                   className="flex h-[32px] w-[32px] shrink-0 items-center justify-center rounded-[6px] text-white opacity-80 transition-colors hover:bg-white/[.10] hover:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#FF3621]/35 focus-visible:ring-offset-1 focus-visible:ring-offset-[#1B3139]"
@@ -2055,7 +1954,7 @@ function Dashboard() {
                   aria-label="App Settings"
                 >
                   <Settings size={17} strokeWidth={1.8} aria-hidden="true" />
-                </button>
+                </button>}
               </div>
             </>
           )}
@@ -2093,7 +1992,7 @@ function Dashboard() {
         />
       )}
       <AccountPricingBanner />
-      <SpGrantsBanner onOpenSettings={() => setShowSettings(true)} />
+      {user.role === "admin" && <SpGrantsBanner onOpenSettings={() => setShowSettings(true)} />}
 
       <header className="bg-white">
         <div className="mx-auto max-w-7xl px-4 pt-8 pb-4 sm:px-6 lg:px-8">
@@ -2317,6 +2216,7 @@ function Dashboard() {
         ) : activeTab === "sql" ? (
           <TabErrorBoundary tabName="SQL">
           <SQLWarehousing360
+            canDrillIntoUsers={user.role === "admin"}
             sqlBreakdownData={sqlBreakdown}
             queryData={dbsqlData ?? undefined}
             isLoading={sqlLoading || dbsqlLoading}
@@ -2333,6 +2233,7 @@ function Dashboard() {
         ) : activeTab === "users-groups" ? (
           <TabErrorBoundary tabName="Users">
           <UsersGroups
+            canDrillIntoUsers={user.role === "admin"}
             startDate={dateRange.startDate}
             endDate={dateRange.endDate}
             data={usersGroupsData}
@@ -2371,7 +2272,7 @@ function Dashboard() {
         onRetryFailed={retryFailedExportData}
       />
 
-      {showSettings && (
+      {user.role === "admin" && showSettings && (
       <Suspense fallback={null}>
         <SettingsDialog
         isOpen={showSettings}
@@ -2465,14 +2366,173 @@ class ErrorBoundary extends React.Component<
   }
 }
 
+function ReportSession(props: ReportProps) {
+  const [client] = useState(createReportQueryClient);
+  return (
+    <QueryClientProvider client={client}>
+      <PricingProvider>
+        <Dashboard {...props} />
+      </PricingProvider>
+    </QueryClientProvider>
+  );
+}
+
+function AccessMessage({ message, retry }: { message: string; retry?: () => void }) {
+  return (
+    <main className="mx-auto max-w-xl p-8">
+      <h1 className="text-xl font-semibold">Cost Observability</h1>
+      <p className="mt-3" role="status">{message}</p>
+      {retry && <button className="mt-4 underline" onClick={retry}>Check again</button>}
+    </main>
+  );
+}
+
+function SetupGate({ user, refreshRole }: { user: User; refreshRole: () => void }) {
+  const [setupCheckPending, setSetupCheckPending] = useState(true);
+  const [setup, setSetup] = useState<"closed" | "wizard" | "incomplete" | "error">("closed");
+  const [attempt, setAttempt] = useState(0);
+  const [initialRole] = useState(user.role);
+  useEffect(() => {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 60_000);
+    let active = true;
+    async function checkSetup() {
+      const response = await fetch("/api/setup/status", { cache: "no-store", signal: controller.signal });
+      if (!response.ok) throw new Error("Setup status unavailable");
+      const status = await response.json();
+      if (!active) return;
+      if (status?.status === "ready") {
+        localStorage.setItem("coc-setup-complete", "true");
+        sessionStorage.setItem("coc-setup-complete", "true");
+      } else if (status?.status === "setup_required") {
+        localStorage.removeItem("coc-setup-complete");
+        sessionStorage.removeItem("coc-setup-complete");
+        // The first installer has no report role yet. A successful claim only
+        // unlocks setup; /user/me must independently authorize the dashboard.
+        if (initialRole === "admin") {
+          setSetup("wizard");
+        } else if (initialRole === "restricted") {
+          const bootstrap = await fetch("/api/setup/bootstrap-admin", {
+            method: "POST",
+            signal: controller.signal,
+          });
+          if (active && bootstrap.ok) {
+            setSetup("wizard");
+            refreshRole();
+          } else if (bootstrap.status !== 409 && bootstrap.status !== 403) {
+            throw new Error("Setup claim failed");
+          }
+        }
+      }
+    }
+    checkSetup().catch(() => {
+      if (active && localStorage.getItem("coc-setup-complete") !== "true" &&
+          sessionStorage.getItem("coc-setup-complete") !== "true") setSetup("error");
+    }).finally(() => {
+      clearTimeout(timeout);
+      if (active) setSetupCheckPending(false);
+    });
+    return () => { active = false; clearTimeout(timeout); controller.abort(); };
+  }, [attempt, initialRole, refreshRole]);
+
+  if (setupCheckPending) return <AccessMessage message="Checking setup status…" />;
+  if (setup === "error") {
+    return <AccessMessage message="We couldn’t verify setup. Check your access and try again." retry={() => {
+      setSetup("closed");
+      setSetupCheckPending(true);
+      setAttempt(n => n + 1);
+      refreshRole();
+    }} />;
+  }
+  if (setup === "wizard" && (user.role === "admin" ||
+      (initialRole === "restricted" && user.role === "restricted"))) {
+    return (
+      <div className="flex min-h-screen items-center justify-center" style={{ backgroundColor: C.oatPage }}>
+        <SetupWizard
+          onComplete={() => {
+            localStorage.setItem("coc-setup-complete", "true");
+            sessionStorage.setItem("coc-setup-complete", "true");
+            fetch("/api/setup/complete", { method: "POST" }).catch(() => {});
+            setSetup("closed");
+            refreshRole();
+          }}
+          onClose={() => { setSetup("incomplete"); refreshRole(); }}
+        />
+      </div>
+    );
+  }
+  if (user.capabilities?.can_view_dashboards !== true ||
+      (user.role !== "admin" && user.role !== "consumer")) {
+    return <AccessMessage message="You can open this app, but you don’t have report access. Ask an app administrator to add you under Identity & Permissions." retry={refreshRole} />;
+  }
+  return (
+    <ReportSession
+      key={`${user.email}:${user.role}`}
+      user={user}
+      setupIncomplete={setup === "incomplete" && user.role === "admin"}
+      onMarkComplete={() => {
+        setSetup("closed");
+        fetch("/api/setup/mark-complete", { method: "POST" }).catch(() => {});
+      }}
+      onResumeSetup={() => {
+        fetch("/api/setup/rerun", { method: "POST" }).catch(() => {});
+        setSetup("wizard");
+      }}
+    />
+  );
+}
+
+class TransientAccessError extends Error {}
+
+function ReportAccessGate() {
+  const { data: user, isPending, isError, failureCount, refetch } = useQuery<User>({
+    queryKey: ["user"],
+    queryFn: async ({ client, queryKey }) => {
+      const response = await fetch("/api/user/me", { cache: "no-store" }).catch(() => {
+        throw new TransientAccessError();
+      });
+      if (response.status >= 500) throw new TransientAccessError();
+      if (!response.ok) throw new Error("Failed to verify report access");
+      const next: User = await response.json();
+      const previous = client.getQueryData<User>(queryKey);
+      // Source routing is module-level in v1. Reset it before the next
+      // dashboard renders, not just when the previous effects clean up.
+      if (previous?.email !== next.email || previous?.role !== next.role ||
+          next.capabilities?.can_view_dashboards !== true) setActiveSourceLabels([]);
+      return next;
+    },
+    retry: (count, error) => count === 0 && error instanceof TransientAccessError,
+    retryDelay: 1000,
+    networkMode: "always",
+    refetchInterval: 15_000,
+  });
+  const refreshRole = useCallback(() => { void refetch(); }, [refetch]);
+  if (isPending) return <AccessMessage message="Checking report access…" />;
+  if (isError || !user?.email) {
+    return <AccessMessage message="We couldn’t verify your access. Reopen this app from Databricks Apps and try again." retry={refreshRole} />;
+  }
+  return (
+    <RefreshRoleContext.Provider value={refreshRole}>
+      <SetupGate key={user.email} user={user} refreshRole={refreshRole} />
+      {/* Hide the app and its body-level dialog portals without losing drafts. */}
+      {failureCount > 0 && createPortal(
+        <div data-access-retry="">
+          <style>{"body > :not([data-access-retry]) { display: none !important; }"}</style>
+          <AccessMessage message="Rechecking report access…" />
+        </div>,
+        document.body,
+      )}
+    </RefreshRoleContext.Provider>
+  );
+}
+
 function App() {
+  const [identityClient] = useState(() => new QueryClient());
   useTransientScrollbarBehavior();
   return (
     <ErrorBoundary>
-      <QueryClientProvider client={queryClient}>
-        <PricingProvider>
-          <Dashboard />
-        </PricingProvider>
+      <QueryClientProvider client={identityClient}>
+        <ReportAccessGate />
       </QueryClientProvider>
     </ErrorBoundary>
   );

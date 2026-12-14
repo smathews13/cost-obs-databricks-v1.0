@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
+import re
+
 TEMPORAL_PRICE_JOIN_MARKER = "/* TEMPORAL_LIST_PRICE_JOIN */"
 CURRENT_PRICE_JOIN_MARKER = "/* CURRENT_LIST_PRICE_JOIN */"
-
-
-import re
 
 _CURRENT_PRICE_JOIN = re.compile(
     r"""LEFT\s+JOIN\s+system\.billing\.list_prices\s+p\s+

@@ -20,6 +20,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
+from server.report_access import ReportAccessMiddleware
 from server.routers import (
     aiml,
     apps,
@@ -320,174 +321,6 @@ def setup_and_check_warehouse():
     except Exception as e:
         logger.error(f"Warehouse setup failed: {e}")
         raise  # This is critical - we can't proceed without a warehouse
-
-
-def setup_system_table_grants():
-    """Grant the active identity access to all required system tables.
-
-    Runs at startup as a non-fatal service-principal operation. If the app
-    principal cannot grant the required privileges, the setup wizard provides
-    administrator remediation.
-
-    Grants cover every system table the app queries so no manual GRANT
-    statements are ever needed after deployment.
-    """
-    from server.db import execute_query, get_workspace_client
-
-    SYSTEM_TABLES = [
-        ("CATALOG", "system"),
-        ("SCHEMA",  "system.billing"),
-        ("TABLE",   "system.billing.usage"),
-        ("TABLE",   "system.billing.list_prices"),
-        ("TABLE",   "system.billing.account_prices"),
-        ("SCHEMA",  "system.query"),
-        ("TABLE",   "system.query.history"),
-        ("SCHEMA",  "system.compute"),
-        ("TABLE",   "system.compute.clusters"),
-        ("TABLE",   "system.compute.warehouses"),
-        ("TABLE",   "system.compute.warehouse_events"),
-        ("SCHEMA",  "system.lakeflow"),
-        ("TABLE",   "system.lakeflow.jobs"),
-        ("TABLE",   "system.lakeflow.pipelines"),
-        ("TABLE",   "system.lakeflow.job_run_timeline"),
-        ("SCHEMA",  "system.serving"),
-        ("TABLE",   "system.serving.served_entities"),
-        ("SCHEMA",  "system.access"),
-        ("TABLE",   "system.access.audit"),
-        ("TABLE",   "system.access.workspaces_latest"),
-    ]
-
-    try:
-        w = get_workspace_client()
-        principal = (w.current_user.me().user_name or "").strip()
-        if not principal:
-            logger.warning("Could not determine principal for system table grants — skipping")
-            return
-
-        logger.info(f"Granting system table access to: {principal}")
-        succeeded = failed = 0
-
-        for obj_type, obj_name in SYSTEM_TABLES:
-            privilege = "USE CATALOG" if obj_type == "CATALOG" else (
-                "USE SCHEMA" if obj_type == "SCHEMA" else "SELECT"
-            )
-            sql = f"GRANT {privilege} ON {obj_type} {obj_name} TO `{principal}`"
-            try:
-                execute_query(sql, no_cache=True)
-                succeeded += 1
-            except Exception as e:
-                err = str(e).lower()
-                # Already granted or object doesn't exist yet — both are non-fatal
-                if "already" in err or "not found" in err or "does not exist" in err:
-                    succeeded += 1
-                else:
-                    logger.warning(f"Grant failed (non-fatal): {sql} — {e}")
-                    failed += 1
-
-        logger.info(f"System table grants complete: {succeeded} ok, {failed} failed")
-
-        # Also grant the current identity permission to create the app schema.
-        # Fails silently if the SP isn't a catalog owner/metastore admin.
-        from server.db import (
-            StorageConfigurationError,
-            get_catalog_schema,
-            validate_app_storage_target,
-        )
-        catalog, schema = get_catalog_schema()
-        try:
-            validate_app_storage_target(catalog, schema)
-        except StorageConfigurationError:
-            logger.warning("Skipping catalog grants — storage config not valid yet (wizard pending or invalid config)")
-            return
-        for catalog_grant in [
-            f"GRANT USE CATALOG ON CATALOG {catalog} TO `{principal}`",
-            f"GRANT CREATE SCHEMA ON CATALOG {catalog} TO `{principal}`",
-        ]:
-            try:
-                execute_query(catalog_grant, no_cache=True)
-                logger.info(f"Catalog grant succeeded: {catalog_grant}")
-            except Exception as e:
-                err = str(e).lower()
-                if "already" in err or "not found" in err or "does not exist" in err:
-                    pass
-                else:
-                    logger.debug(f"Catalog grant failed (non-fatal — SP may not own catalog): {e}")
-
-        # If the current SDK principal and injected app client ID differ, also
-        # pre-grant the injected SP identity. Non-fatal and skipped when absent.
-        sp_client_id = os.getenv("DATABRICKS_CLIENT_ID", "")
-        if sp_client_id and sp_client_id != principal:
-            http_path = os.getenv("DATABRICKS_HTTP_PATH", "")
-            warehouse_id = http_path.split("/")[-1] if http_path and "/" in http_path else ""
-            sp_schema_grants = [
-                f"GRANT USE CATALOG ON CATALOG {catalog} TO `{sp_client_id}`",
-                f"GRANT USE SCHEMA ON SCHEMA {catalog}.{schema} TO `{sp_client_id}`",
-                f"GRANT CREATE TABLE ON SCHEMA {catalog}.{schema} TO `{sp_client_id}`",
-                f"GRANT SELECT ON SCHEMA {catalog}.{schema} TO `{sp_client_id}`",
-            ]
-            # Warehouse CAN_USE must be granted via REST API — SQL syntax is invalid.
-            # setup.py _grant_warehouse_can_use() handles this on each setup/status call.
-            sp_ok = 0
-            for grant_sql in sp_schema_grants:
-                try:
-                    execute_query(grant_sql, no_cache=True)
-                    sp_ok += 1
-                except Exception as e:
-                    err = str(e).lower()
-                    if "already" in err:
-                        sp_ok += 1
-                    else:
-                        logger.debug(f"SP pre-grant failed (non-fatal): {grant_sql} — {e}")
-            logger.info(f"SP schema pre-grants: {sp_ok}/{len(sp_schema_grants)} applied for {sp_client_id}")
-
-            # Warehouse CAN_USE — must use REST API (SQL syntax not supported)
-            if warehouse_id:
-                try:
-                    from server.routers.setup import _grant_warehouse_can_use
-                    _grant_warehouse_can_use(w, sp_client_id)
-                    logger.info(f"Warehouse CAN_USE granted for SP {sp_client_id} on warehouse {warehouse_id}")
-                except Exception as wh_err:
-                    logger.warning(
-                        f"Warehouse CAN_USE grant failed for {sp_client_id} on {warehouse_id} — "
-                        f"a workspace admin may need to grant this manually: {wh_err}"
-                    )
-
-    except Exception as e:
-        logger.warning(f"System table grant setup failed (non-fatal): {e}")
-
-
-def setup_system_access_schema():
-    """Enable system.access schema so workspace names resolve in billing views.
-
-    Calls the Unity Catalog SystemSchemas API to enable the 'access' schema on
-    the current metastore. This is idempotent — safe to call if already enabled.
-    Requires the SP to be a metastore admin or account admin; fails silently
-    otherwise (workspace data will still show, just without names).
-    """
-    try:
-        from server.db import get_workspace_client
-        w = get_workspace_client()
-
-        # Get the current metastore ID
-        metastore = w.metastores.current()
-        metastore_id = metastore.metastore_id
-        if not metastore_id:
-            logger.warning("Could not determine metastore ID — skipping system.access setup")
-            return
-
-        # Enable the access schema (idempotent)
-        w.system_schemas.enable(metastore_id=metastore_id, schema_name="access")
-        logger.info("system.access schema enabled (or already enabled)")
-
-    except Exception as e:
-        err = str(e).lower()
-        if "already enabled" in err or "already exists" in err:
-            logger.info("system.access schema already enabled")
-        else:
-            logger.warning(
-                f"Could not enable system.access schema (non-fatal — workspace names will not resolve): "
-                f"{type(e).__name__}: {e}"
-            )
 
 
 def _record_startup_skip_once(reason: str, *, blocked: bool = False) -> None:
@@ -915,23 +748,10 @@ def startup_tasks():
     # Step 0: Set up dedicated warehouse (creates Large serverless warehouse if needed)
     setup_and_check_warehouse()
 
-    # Step 0a: No synthetic warehouse warm-up ping. Startup steps below that
-    # genuinely need the warehouse (system.access setup, MV creation) issue real
-    # queries that trigger auto-start on their own — we never fire a warm-up query.
-
-    # Step 0b: Enable system.access schema for workspace name resolution
-    setup_system_access_schema()
-
-    # Step 0c: Grant the active identity access to all required system tables
-    # Only run on first setup — grants are persistent, no need to re-run every restart.
+    # Only an authorized operator provisions system schemas and grants.
     from server.db import read_dbfs_setup_complete
     from server.routers.setup import SETUP_DONE_FILE
     _setup_complete = os.path.exists(SETUP_DONE_FILE) or read_dbfs_setup_complete()
-    if not _setup_complete:
-        setup_system_table_grants()
-    else:
-        logger.info("Setup already complete — skipping system table grants")
-
     # Step 0d: Restore refresh log from Delta (file is ephemeral, wiped on redeploy).
     # Must happen before setup_materialized_views() which reads the log for stale-check.
     try:
@@ -1323,6 +1143,7 @@ app = FastAPI(
 
 # Request database context — SQL credentials remain service-principal-only.
 app.add_middleware(RequestContextMiddleware)
+app.add_middleware(ReportAccessMiddleware)
 
 # CORS configuration - externalized for production
 # Set CORS_ORIGINS env var for production (comma-separated list of origins)
@@ -1332,7 +1153,7 @@ app.add_middleware(
     allow_origins=cors_origins.split(","),
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-    allow_headers=["Content-Type", "Authorization", "X-Requested-With", "X-Forwarded-Email"],
+    allow_headers=["Content-Type", "Authorization", "X-Requested-With"],
     expose_headers=["X-Request-ID"],
 )
 

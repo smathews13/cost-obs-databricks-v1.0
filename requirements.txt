@@ -6,6 +6,7 @@ annotated-types==0.7.0
     # via pydantic
 anyio==4.12.1
     # via
+    #   fastapi
     #   httpx
     #   starlette
     #   watchfiles
@@ -30,7 +31,7 @@ databricks-sql-connector==3.7.4
     # via cost-observability-control
 et-xmlfile==2.0.0
     # via openpyxl
-fastapi==0.128.0
+fastapi==0.165.2
     # via cost-observability-control
 google-auth==2.47.0
     # via databricks-sdk
@@ -59,6 +60,8 @@ oauthlib==3.3.1
     # via databricks-sql-connector
 openpyxl==3.1.5
     # via databricks-sql-connector
+opentelemetry-api==1.46.1
+    # via fastapi
 pandas==2.2.3
     # via databricks-sql-connector
 protobuf==5.29.6
@@ -71,9 +74,9 @@ pyasn1==0.6.2
     #   rsa
 pyasn1-modules==0.4.2
     # via google-auth
-pydantic==2.12.5
+pydantic==2.14.4
     # via fastapi
-pydantic-core==2.41.5
+pydantic-core==2.50.5
     # via pydantic
 python-dateutil==2.9.0.post0
     # via pandas
@@ -93,20 +96,23 @@ six==1.17.0
     # via
     #   python-dateutil
     #   thrift
-starlette==0.50.0
+starlette==1.10.0
     # via fastapi
 thrift==0.20.0
     # via databricks-sql-connector
-typing-extensions==4.15.0
+typing-extensions==4.16.0
     # via
     #   anyio
     #   fastapi
+    #   opentelemetry-api
     #   pydantic
     #   pydantic-core
     #   starlette
     #   typing-inspection
-typing-inspection==0.4.2
-    # via pydantic
+typing-inspection==0.4.5
+    # via
+    #   fastapi
+    #   pydantic
 tzdata==2025.3
     # via pandas
 urllib3==2.6.3

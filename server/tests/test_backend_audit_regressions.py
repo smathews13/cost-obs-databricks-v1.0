@@ -67,9 +67,10 @@ class _ImmediateThread:
         self.target(*self.args)
 
 
-def test_user_payload_exposes_route_capabilities():
+def test_user_payload_exposes_route_capabilities(monkeypatch):
+    monkeypatch.setenv("DATABRICKS_APP_NAME", "test-app")
     request = SimpleNamespace(headers={"X-Forwarded-Email": "viewer@example.com"})
-    with patch.object(user, "_get_user_role", return_value="consumer"):
+    with patch("server.auth.get_user_role", return_value="consumer"):
         payload = asyncio.run(user.get_current_user(request))
 
     assert payload["role"] == "consumer"
@@ -78,9 +79,11 @@ def test_user_payload_exposes_route_capabilities():
     assert payload["capabilities"]["can_manage_data"] is False
 
 
-def test_settings_permissions_payload_includes_both_role_capabilities():
+def test_settings_permissions_payload_includes_both_role_capabilities(monkeypatch):
+    monkeypatch.setenv("DATABRICKS_APP_NAME", "test-app")
     request = SimpleNamespace(headers={"X-Forwarded-Email": "admin@example.com"})
     with (
+        patch.object(health, "deployment_metadata", return_value={}),
         patch.object(
             settings,
             "_load_user_permissions",

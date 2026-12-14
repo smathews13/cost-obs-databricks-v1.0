@@ -89,9 +89,14 @@ build the browser bundle.
 
 ## First-run setup
 
-Open the app and complete the setup wizard:
+Open the app as the original app creator (or the operator named in
+`INSTALLER_EMAIL`). First-run setup verifies the signed-in identity with
+the forwarded user OAuth token. A temporary installer claim only authorizes
+setup; it is not report access. Keep the app behind the Databricks Apps
+proxy. Complete the setup wizard:
 
-1. Select or create a dedicated catalog and schema.
+1. Select a dedicated catalog and schema. Ask the owner to create missing
+   storage if the app does not already have permission to do so.
 2. Review readiness for the bound warehouse and core system tables.
 3. Copy the generated grant SQL and run it as the indicated metastore
    administrator. The SQL targets the current app service principal.
@@ -144,18 +149,34 @@ Two independent authorization layers apply:
 
 1. **Databricks App ACLs** determine who can open the app. Manage these in the
    Databricks Apps resource permissions.
-2. **In-app roles** determine what an authenticated app user can change.
+2. **In-app roles** determine who can see reports and change settings.
    - **Consumer:** view dashboards and basic settings information.
    - **Admin:** Consumer access plus shared settings, role, source, alert,
      rebuild, setup, and experimental mutations.
    - **Owner:** the durable initial Admin; cannot be demoted or removed.
 
-An authenticated user omitted from the in-app list defaults to Consumer.
-Adding or removing an in-app Consumer does **not** grant or revoke the
-Databricks App ACL. To deny app access, change the Databricks App ACL.
+Unlisted users are restricted. Before upgrading, verify the Owner and
+explicitly enroll the approved audience in **Settings → Identity & Permissions**.
+Removing the in-app role denies subsequent report requests. Remove the
+Databricks App ACL separately to deny launch. An unavailable role store
+does not confer report access.
 
 All warehouse SQL runs as the app service principal. User identity forwarded by
-Databricks Apps is used for application authorization only.
+Databricks Apps is used for application authorization only. A Consumer can
+see the deployment's entire configured scope, potentially the whole account.
+Do not rely on dashboard filters to separate different audiences.
+
+The app does not grant itself privileges or enable system schemas on startup.
+Have an authorized operator apply the scoped setup SQL and use the warehouse
+permissions UI for `CAN USE`. Review inherited access on existing installations;
+the app does not revoke customer-managed grants.
+
+Search application logs for `cost_obs.access_change` to review role and
+workspace-scope saves and denied writes. These events use keyed aliases,
+not raw identities or workspace IDs. A stable `COST_OBS_MASKING_KEY` from
+secret management preserves correlation across app credential rotations.
+Without either key, aliases collapse to a generic masked label. Forward logs
+to a restricted, retained destination; they are not an immutable ledger.
 
 ## Privacy and data classification
 
@@ -169,8 +190,9 @@ Treat the app as sensitive cost and operational telemetry:
 - optional SCIM enrichment exposes group membership;
 - optional cloud exports contain account and infrastructure metadata.
 
-v1 has no global identity/query-text masking mode. Export anonymization is an
-export-time option and does not redact the UI or managed Delta tables. Limit
+Consumer report responses mask recognized identities and SQL previews before
+display or client export. Admins may still see original values. Masking does
+not change managed Delta tables or previously downloaded files. Limit
 Databricks App ACLs, warehouse access, and Unity Catalog access to approved
 users. Do not share the app-managed schema broadly.
 

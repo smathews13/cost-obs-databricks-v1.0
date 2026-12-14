@@ -63,19 +63,20 @@ const CLOUD_LABELS: Record<string, string> = {
   gcp: "Google Cloud Platform",
 };
 
-function PermissionErrorBlock({ error, onGranted }: { error: string; onGranted: () => void }) {
+interface PreflightResult {
+  ok: boolean;
+  status: string;
+  message: string;
+  grants_sql?: string;
+}
+
+function PermissionErrorBlock({ error, sql }: { error: string; sql?: string }) {
   const [copied, setCopied] = useState(false);
-  const [grantStatus, setGrantStatus] = useState<"idle" | "running" | "ok" | "fail">("idle");
-  const [grantMessage, setGrantMessage] = useState("");
 
-  // Extract the GRANT SQL from the error message: use [\s\S] so periods in
-  // email addresses (e.g. sam.mathews@databricks.com) don't break the match
-  const grantMatch = error.match(/(GRANT [\s\S]+)$/);
-  const rawGrants = grantMatch ? grantMatch[1].trim() : null;
-  // Normalise to one statement per line
-  const grantSql = rawGrants ? rawGrants.replace(/;\s*/g, ";\n").trim() : null;
-
-  const msgPart = grantMatch ? error.slice(0, error.indexOf(grantMatch[1])).trim() : error;
+  // Storage checks append grants to the message; preflight sends a separate field.
+  const grantStart = error.search(/\bGRANT (?:USE|CREATE|SELECT) /i);
+  const grantSql = sql || (grantStart >= 0 ? error.slice(grantStart).trim() : "");
+  const msgPart = grantStart >= 0 ? error.slice(0, grantStart).trim() : error;
 
   const handleCopy = () => {
     if (grantSql) {
@@ -86,26 +87,6 @@ function PermissionErrorBlock({ error, onGranted }: { error: string; onGranted: 
     }
   };
 
-  const handleGrant = async () => {
-    setGrantStatus("running");
-    setGrantMessage("");
-    try {
-      const res = await fetch("/api/setup/grant-catalog-access", { method: "POST" });
-      const data = await res.json();
-      if (data.ok) {
-        setGrantStatus("ok");
-        setGrantMessage(data.message);
-        setTimeout(onGranted, 1500);
-      } else {
-        setGrantStatus("fail");
-        setGrantMessage(data.message);
-      }
-    } catch {
-      setGrantStatus("fail");
-      setGrantMessage("Request failed: check server logs");
-    }
-  };
-
   return (
     <div className="mb-4 rounded-lg border border-red-200 bg-red-50 p-4 space-y-3">
       <p className="text-sm text-red-700">{msgPart}</p>
@@ -113,7 +94,7 @@ function PermissionErrorBlock({ error, onGranted }: { error: string; onGranted: 
       {grantSql && (
         <div className="rounded border border-gray-700 bg-gray-900 overflow-hidden">
           <div className="flex items-center justify-between px-3 py-1.5 border-b border-gray-700">
-            <span className="text-[10px] font-medium text-gray-500 uppercase tracking-wide">SQL: run as metastore admin</span>
+            <span className="text-[10px] font-medium text-gray-300 uppercase tracking-wide">SQL for an authorized operator</span>
             <button
               onClick={handleCopy}
               className="text-[11px] font-medium text-gray-500 hover:text-white transition-colors"
@@ -127,24 +108,9 @@ function PermissionErrorBlock({ error, onGranted }: { error: string; onGranted: 
         </div>
       )}
 
-      <div className="flex items-center gap-3 flex-wrap">
-        <button
-          onClick={handleGrant}
-          disabled={grantStatus === "running" || grantStatus === "ok"}
-          className="inline-flex items-center gap-1.5 rounded px-3 py-1.5 text-xs font-medium text-white disabled:opacity-60 transition-colors"
-          style={{ backgroundColor: grantStatus === "ok" ? C.successFill : C.lava }}
-        >
-          {grantStatus === "running" && <Spinner size="xs" />}
-          {grantStatus === "ok" ? "Granted!" : grantStatus === "running" ? "Granting…" : "Try to grant access"}
-        </button>
-        <p className="text-[11px] text-red-600">
-          {grantStatus === "ok" || grantStatus === "running"
-            ? grantMessage
-            : grantStatus === "fail"
-            ? <span className="text-red-700">{grantMessage}: copy the SQL above and ask a metastore admin to run it.</span>
-            : "Requires metastore admin rights. If this fails, copy the SQL above and ask your admin."}
-        </p>
-      </div>
+      {grantSql && <p className="text-xs text-red-700">
+        Ask an authorized operator to review and run the required SQL, then retry this step.
+      </p>}
     </div>
   );
 }
@@ -175,7 +141,7 @@ export function SetupWizard({ onComplete, onClose, embedded }: SetupWizardProps)
   const [storagePhase, setStoragePhase] = useState<'idle' | 'saving' | 'creating-catalog' | 'creating-schema' | 'done' | 'error'>('idle');
   const [storageChecks, setStorageChecks] = useState<{ config: boolean | null; catalog: boolean | null; schema: boolean | null }>({ config: null, catalog: null, schema: null });
   const [error, setError] = useState<string | null>(null);
-  const [preflightResult, setPreflightResult] = useState<{ ok: boolean; status: string; message: string } | null>(null);
+  const [preflightResult, setPreflightResult] = useState<PreflightResult | null>(null);
   const [preflightLoading, setPreflightLoading] = useState(false);
 
   // Storage location step state
@@ -507,6 +473,7 @@ export function SetupWizard({ onComplete, onClose, embedded }: SetupWizardProps)
           {onClose && (
             <button
               onClick={onClose}
+              aria-label="Close setup"
               className="absolute right-4 top-4 rounded-full p-1 text-white/60 hover:bg-white/10 hover:text-white transition-colors"
             >
               <svg className="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
@@ -545,9 +512,9 @@ export function SetupWizard({ onComplete, onClose, embedded }: SetupWizardProps)
         <div className="flex-1 min-h-0 overflow-y-auto px-8 py-6">
           {error && (() => {
             // Detect permission errors that include GRANT SQL
-            const isPermissionError = /needs.*CREATE SCHEMA|needs.*USE CATALOG|GRANT USE CATALOG|GRANT CREATE SCHEMA/i.test(error);
+            const isPermissionError = /needs.*CREATE SCHEMA|needs.*USE CATALOG|GRANT (USE|CREATE|SELECT) /i.test(error);
             if (isPermissionError) {
-              return <PermissionErrorBlock error={error} onGranted={() => { setError(null); }} />;
+              return <PermissionErrorBlock error={error} />;
             }
             return (
               <div className="mb-4 rounded-lg bg-red-50 p-3 text-sm text-red-700">
@@ -754,7 +721,7 @@ export function SetupWizard({ onComplete, onClose, embedded }: SetupWizardProps)
                           });
                           const body = await res.json().catch(() => ({}));
                           if (!res.ok || body.ok === false) {
-                            if (attempt === 3) {
+                            if (body.status === "manual_required" || attempt === 3) {
                               setError(body.message || body.detail || `Could not create catalog \`${cat}\``);
                               setStorageChecks(c => ({ ...c, catalog: false }));
                               setStoragePhase("error");
@@ -791,7 +758,7 @@ export function SetupWizard({ onComplete, onClose, embedded }: SetupWizardProps)
                           });
                           const body = await res.json().catch(() => ({}));
                           if (!res.ok || body.ok === false) {
-                            if (attempt === 3) {
+                            if (body.status === "manual_required" || attempt === 3) {
                               setError(body.message || body.detail || `Could not create schema \`${cat}.${sch}\``);
                               setStorageChecks(c => ({ ...c, schema: false }));
                               setStoragePhase("error");
@@ -1174,7 +1141,7 @@ function CreateTablesStep({ setupStatus, creating, tablesJustCreated, preflightR
   setupStatus: SetupStatus | null;
   creating: boolean;
   tablesJustCreated: boolean;
-  preflightResult: { ok: boolean; status: string; message: string } | null;
+  preflightResult: PreflightResult | null;
   preflightLoading: boolean;
   onRecheck: () => void;
   buildWarning: string | null;
@@ -1187,10 +1154,7 @@ function CreateTablesStep({ setupStatus, creating, tablesJustCreated, preflightR
   if (preflightResult && !preflightResult.ok) {
     return (
       <div className="space-y-4">
-        <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-3">
-          <p className="text-sm font-medium text-red-800 mb-1">Catalog not accessible</p>
-          <p className="text-sm text-red-700">{preflightResult.message}</p>
-        </div>
+        <PermissionErrorBlock error={preflightResult.message} sql={preflightResult.grants_sql} />
         <button
           onClick={onRecheck}
           className="text-sm font-medium hover:underline"
@@ -1208,7 +1172,7 @@ function CreateTablesStep({ setupStatus, creating, tablesJustCreated, preflightR
     const progressEntries = Object.entries(tableProgress);
     const doneCount = Object.values(tableProgress).filter((state) => state === "done").length;
     const phaseLabels: Record<string, string> = {
-      granting_access: "Applying catalog and system-table access",
+      granting_access: "Checking catalog and system-table access",
       creating_tables: "Creating cost tables",
       creating_config_tables: "Creating app configuration tables",
       verifying: "Verifying the app can read every table",

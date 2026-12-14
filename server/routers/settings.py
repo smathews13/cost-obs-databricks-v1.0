@@ -946,16 +946,6 @@ async def _get_tables_status_inner(request: Request):
     global _tables_cache, _tables_cache_ts
     from server.db import _user_token, execute_query, get_catalog_schema_status
 
-    # Read the raw forwarded token directly — _auth_mode may be locked to "sp"
-    # (e.g. warehouse was cold on startup and the scope check failed), which forces
-    # _user_token to "" even when x-forwarded-access-token IS present.  Reading the
-    # header directly bypasses that lock and ensures table checks always run as the
-    # user when the SQL scope is configured.
-    _captured_token = (
-        request.headers.get("x-forwarded-access-token", "")
-        or _user_token.get()
-    )
-
     MV_TABLES = list(_managed_table_inventory())
     # Which tables are conceptually "materialized views" (rebuilt on schedule)
     # vs persistent managed tables
@@ -3110,19 +3100,19 @@ def _save_user_permissions_to_table(
     consumers: list[str],
     *,
     owner: str | None = None,
-) -> None:
+) -> list[tuple[str, str]]:
     """Atomically replace permissions without exposing a zero-admin state."""
     from server.db import clear_query_cache, execute_write
-    if not admins:
+    normalized_admins = list(dict.fromkeys(email.strip().lower() for email in admins if email.strip()))
+    if not normalized_admins:
         raise ValueError("At least one administrator is required.")
     # Ensure the table exists before writing. If this raises, the SP lacks
     # CREATE TABLE permission — propagate so the caller gets a clear error.
     _ensure_permissions_table()
     table = _permissions_table()
-    normalized_admins = list(dict.fromkeys(email.strip().lower() for email in admins))
     normalized_consumers = [
         email
-        for email in dict.fromkeys(item.strip().lower() for item in consumers)
+        for email in dict.fromkeys(item.strip().lower() for item in consumers if item.strip())
         if email not in normalized_admins
     ]
     normalized_owner = (owner or "").strip().lower()
@@ -3148,16 +3138,13 @@ def _save_user_permissions_to_table(
         f"FROM VALUES {', '.join(values)} AS source(role, email)",
         params,
     )
-    # Invalidate cached permission reads so the change is visible immediately.
-    from server.auth import reset_permission_cache
-
-    reset_permission_cache()
     clear_query_cache("perms")
     logger.info(
         "Saved user permissions to Delta table (%d admins, %d consumers)",
         len(normalized_admins),
         len(normalized_consumers),
     )
+    return rows
 
 
 async def _permission_owner(perms: dict[str, Any]) -> dict[str, Any]:
@@ -3177,7 +3164,7 @@ async def _permission_owner(perms: dict[str, Any]) -> dict[str, Any]:
         logger.debug("Deployment creator unavailable for permission personas: %s", exc)
     deployment_creator = str(deployment.get("deployer") or "").strip().lower()
 
-    if deployment_creator and deployment_creator in admins:
+    if deployment_creator in admins and (not durable_owner or deployment_creator == durable_owner):
         return {
             "email": deployment_creator,
             "source": deployment.get("source") or "deployment_metadata",
@@ -3204,6 +3191,7 @@ async def get_user_permissions(request: Request) -> dict:
     """Return the admin and consumer user lists."""
     from server.auth import PermissionStoreUnavailable, request_identity
 
+    current_user = request_identity(request)
     try:
         perms = await asyncio.to_thread(_load_user_permissions)
     except PermissionStoreUnavailable as exc:
@@ -3211,6 +3199,8 @@ async def get_user_permissions(request: Request) -> dict:
             status_code=503,
             detail="Permission state is temporarily unavailable",
         ) from exc
+    if current_user not in perms["admins"]:
+        raise HTTPException(status_code=403, detail="Admin role required")
     try:
         from server.db import get_catalog_schema
         catalog, schema = get_catalog_schema()
@@ -3219,16 +3209,10 @@ async def get_user_permissions(request: Request) -> dict:
         perms["table_location"] = None
     # Tell the UI who the current user is and expose the same capability policy
     # used by /api/user/me. Protected mutation routes still enforce _require_admin.
-    current_user = request_identity(request)
-    current_role = (
-        "admin"
-        if current_user in perms.get("admins", [])
-        else "consumer"
-    )
     from server.routers.user import ROLE_CAPABILITIES
 
     perms["current_user"] = current_user
-    perms["current_role"] = current_role
+    perms["current_role"] = "admin"
     perms["role_capabilities"] = {
         role: dict(capabilities)
         for role, capabilities in ROLE_CAPABILITIES.items()
@@ -3240,13 +3224,13 @@ async def get_user_permissions(request: Request) -> dict:
 @router.post("/user-permissions")
 async def save_user_permissions(request: Request, data: UserPermissionsModel) -> dict:
     """Save permissions to Delta table."""
-    await _require_admin_async(request)
+    actor = await _require_admin_async(request)
     normalized_admins = list(dict.fromkeys(
-        email.strip() for email in data.admins if email.strip()
+        email.strip().lower() for email in data.admins if email.strip()
     ))
     normalized_consumers = list(dict.fromkeys(
-        email.strip() for email in data.consumers
-        if email.strip() and email.strip() not in normalized_admins
+        email.strip().lower() for email in data.consumers
+        if email.strip() and email.strip().lower() not in normalized_admins
     ))
     if not normalized_admins:
         raise HTTPException(
@@ -3260,6 +3244,8 @@ async def save_user_permissions(request: Request, data: UserPermissionsModel) ->
             status_code=503,
             detail="Permission state is temporarily unavailable",
         ) from exc
+    if actor not in current_permissions["admins"]:
+        raise HTTPException(status_code=403, detail="Admin role required")
     owner = await _permission_owner(current_permissions)
     owner_email = str(owner.get("email") or "").strip().lower()
     if owner_email and owner_email not in {
@@ -3285,11 +3271,15 @@ async def save_user_permissions(request: Request, data: UserPermissionsModel) ->
             detail="App storage location not configured — complete the Setup Wizard before managing permissions.",
         )
     try:
-        _save_user_permissions_to_table(
+        from server import access_audit
+
+        rows = await asyncio.to_thread(
+            _save_user_permissions_to_table,
             normalized_admins,
             normalized_consumers,
             owner=owner_email or None,
         )
+        access_audit.roles_saved(actor, current_permissions, rows, "roles")
         logger.info(
             "Permissions saved to Delta table (%s admins, %s consumers)",
             len(normalized_admins),

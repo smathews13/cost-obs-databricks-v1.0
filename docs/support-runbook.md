@@ -95,13 +95,13 @@ Databricks App ACLs and in-app roles are different:
 - App ACLs decide who can launch the app.
 - Consumers can view dashboards.
 - Admins can mutate settings, roles, sources, alerts, and managed data.
-- Unlisted authenticated app users default to Consumer.
+- Unlisted users are restricted. Assign Consumer explicitly for dashboard access.
 - The Owner remains an Admin and cannot be removed or demoted.
 
-To deny access, change the Databricks App ACL. Removing a Consumer from the
-in-app list alone does not deny launch or dashboard access.
+Removing a Consumer from the in-app list denies new report requests.
+Change the Databricks App ACL separately to deny launch.
 
-If role storage is unavailable, administrative mutations fail closed. Repair
+If role storage is unavailable, reports and administrative mutations fail closed. Repair
 the app-managed schema instead of bypassing authorization.
 
 ## Clear or rebuild data safely

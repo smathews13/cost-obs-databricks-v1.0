@@ -68,9 +68,17 @@ describe("user anonymization", () => {
     expect(result.has(servicePrincipal)).toBe(false);
   });
 
+  it("does not offer identity details without admin access", () => {
+    render(createElement(UsersGroups, defaultProps));
+    expect(screen.getByText("Top Users by Spend")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Details" })).not.toBeInTheDocument();
+    expect(screen.queryByText(/click a bar to drill down/i)).not.toBeInTheDocument();
+  });
+
   it("keeps human identities anonymized in details and product drilldowns", () => {
     render(createElement(UsersGroups, {
       ...defaultProps,
+      canDrillIntoUsers: true,
       anonymizeUsers: true,
     }));
 

@@ -212,8 +212,8 @@ describe("SettingsPermissions: SP identity panel", () => {
 // Grant SQL bundle uses the actual SP name
 // ---------------------------------------------------------------------------
 
-describe("SettingsPermissions: grant bundle targets actual SP name", () => {
-  it("grant SQL uses sp_display_name, not a placeholder", async () => {
+describe("SettingsPermissions: grant bundle targets the app identity", () => {
+  it("grant SQL uses the service principal client ID", async () => {
     mockApis(SP_AUTH_STATUS);
     renderPermissions();
 
@@ -222,9 +222,7 @@ describe("SettingsPermissions: grant bundle targets actual SP name", () => {
       // The grant bundle is rendered when identity is SP or token is absent
       const codeBlocks = document.querySelectorAll("code, pre");
       const sqlText = Array.from(codeBlocks).map(el => el.textContent ?? "").join("\n");
-      // Must reference the real SP name, not a generic placeholder
-      expect(sqlText).toContain("cost-observer-app-sp");
-      expect(sqlText).not.toContain("<service-principal>");
+      expect(sqlText).toContain(`GRANT USE CATALOG ON CATALOG system TO \`${SP_AUTH_STATUS.sp_client_id}\``);
     });
   });
 
@@ -238,6 +236,8 @@ describe("SettingsPermissions: grant bundle targets actual SP name", () => {
       const sqlText = Array.from(codeBlocks).map(el => el.textContent ?? "").join("\n");
       // Section 1 grants must target the SP; no user-specific grants when SP is active identity
       expect(sqlText).toContain("GRANT USE CATALOG ON CATALOG system TO");
+      expect(sqlText).not.toContain(`TO \`${SP_AUTH_STATUS.user_email}\``);
+      expect(sqlText).not.toContain("GRANT SELECT ON SCHEMA");
     });
   });
 });
@@ -275,10 +275,10 @@ describe("SettingsPermissions: polished access controls", () => {
     });
     renderPermissions();
 
-    expect(await screen.findByText(/bootstrap mode: every authenticated user is an implicit admin/i))
+    expect(await screen.findByText(/first verified setup owner claims the admin role/i))
       .toBeVisible();
-    expect(screen.getByText(/server currently treats every authenticated user/i)).toBeVisible();
-    expect(screen.queryByText(/everyone is a consumer/i)).not.toBeInTheDocument();
+    expect(screen.getByText(/only listed admins and consumers can view reports/i)).toBeVisible();
+    expect(screen.queryByText(/implicit admin/i)).not.toBeInTheDocument();
   });
 
   it("renders labeled custom role menus with a lava focus treatment and chevron", async () => {
@@ -349,7 +349,7 @@ describe("SettingsPermissions: polished access controls", () => {
     renderPermissions();
 
     const grants = await screen.findByRole("button", {
-      name: "App runtime grants: exact SQL (run as metastore admin)",
+      name: "App runtime grants: SQL for an authorized operator",
     });
     expect(grants).toHaveAttribute("aria-expanded", "true");
     expect(grants.querySelector("svg[aria-hidden='true']")).toBeInTheDocument();

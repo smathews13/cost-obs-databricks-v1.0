@@ -23,9 +23,6 @@ from server.feedback import (
 router = APIRouter()
 logger = logging.getLogger(__name__)
 
-SETTINGS_DIR = os.path.join(os.path.dirname(__file__), "..", "..", ".settings")
-USER_PERMISSIONS_FILE = os.path.join(SETTINGS_DIR, "user_permissions.json")
-
 # Service-principal display-name lookup — application_id -> display_name.
 # Fetched via WorkspaceClient once per day since SPs rarely change; falls back
 # to an empty map on SDK error so consumers can still render raw SP-<hex>.
@@ -73,12 +70,20 @@ ROLE_CAPABILITIES = {
         "can_manage_users": False,
         "can_manage_data": False,
     },
+    "restricted": {
+        "summary": "Ask an administrator to assign you Consumer or Admin access.",
+        "can_view_dashboards": False,
+        "can_view_settings": False,
+        "can_manage_settings": False,
+        "can_manage_users": False,
+        "can_manage_data": False,
+    },
 }
 
 
 def get_role_capabilities(role: str) -> dict[str, Any]:
     """Return a copy of the route/UI capabilities for an app role."""
-    return dict(ROLE_CAPABILITIES.get(role, ROLE_CAPABILITIES["consumer"]))
+    return dict(ROLE_CAPABILITIES.get(role, ROLE_CAPABILITIES["restricted"]))
 
 
 def _feedback_targets_from_env(
@@ -264,37 +269,16 @@ def _list_service_principals_sync() -> dict[str, str]:
     return out
 
 
-def _load_permissions() -> dict:
-    """Compatibility wrapper for centralized permission loading."""
-    from server.auth import get_permission_snapshot_sync
-
-    return get_permission_snapshot_sync().as_dict()
-
-
-def _get_user_role(email: str) -> str:
-    """Return 'admin' or 'consumer' for the given email based on stored permissions."""
-    try:
-        perms = _load_permissions()
-    except Exception:
-        return "consumer"
-    if email.strip().lower() in perms.get("admins", []):
-        return "admin"
-    return "consumer"
-
-
-
 @router.get("/me")
 async def get_current_user(request: Request):
     """Get current user information."""
-    from server.auth import request_identity
+    from server.auth import get_user_role, request_identity
 
     user_email = request_identity(request)
-    user_name = request.headers.get("X-Forwarded-User", user_email.split("@")[0] if "@" in user_email else user_email)
-
-    role = await asyncio.to_thread(_get_user_role, user_email)
+    role = await get_user_role(request)
     return {
         "email": user_email,
-        "name": user_name,
+        "name": user_email.split("@")[0],
         "role": role,
         "capabilities": get_role_capabilities(role),
     }

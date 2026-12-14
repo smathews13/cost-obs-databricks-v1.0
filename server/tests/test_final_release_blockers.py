@@ -204,17 +204,16 @@ def test_concurrent_unified_schedule_partial_updates_do_not_overwrite(tmp_path):
     assert state["frequency"] == "weekly"
 
 
-def test_legacy_azure_connection_routes_call_guarded_handlers():
+def test_legacy_azure_connection_routes_call_guarded_handlers(monkeypatch):
+    monkeypatch.setenv("DATABRICKS_APP_NAME", "test-app")
     app = FastAPI()
     app.include_router(settings.router, prefix="/api/settings")
     client = TestClient(app)
     stored = []
 
-    auth._permission_cache = auth.PermissionSnapshot(
-        state=auth.PermissionState.CONFIGURED,
-        admins=("admin@example.com",),
-        consumers=(),
-        loaded_at=__import__("time").monotonic(),
+    monkeypatch.setattr(
+        auth, "_load_permission_snapshot_from_store",
+        lambda: auth._snapshot_from_rows([{"role": "admin", "email": "admin@example.com"}]),
     )
     with (
         patch.object(settings, "_load_connections", side_effect=lambda: [dict(item) for item in stored]),
@@ -245,18 +244,20 @@ def test_legacy_azure_connection_routes_call_guarded_handlers():
         assert deleted.json() == {"status": "deleted", "id": connection_id}
 
 
-def test_costly_and_mutating_routes_reject_consumers_but_reads_remain_available():
+def test_costly_and_mutating_routes_reject_consumers_but_reads_remain_available(monkeypatch):
+    monkeypatch.setenv("DATABRICKS_APP_NAME", "test-app")
     app = FastAPI()
     app.include_router(setup.router, prefix="/api/setup")
     app.include_router(settings.router, prefix="/api/settings")
     app.include_router(users_groups.router, prefix="/api/users-groups")
     client = TestClient(app)
     headers = {"X-Forwarded-Email": "consumer@example.com"}
-    auth._permission_cache = auth.PermissionSnapshot(
-        state=auth.PermissionState.CONFIGURED,
-        admins=("admin@example.com",),
-        consumers=("consumer@example.com",),
-        loaded_at=__import__("time").monotonic(),
+    monkeypatch.setattr(
+        auth, "_load_permission_snapshot_from_store",
+        lambda: auth._snapshot_from_rows([
+            {"role": "admin", "email": "admin@example.com"},
+            {"role": "consumer", "email": "consumer@example.com"},
+        ]),
     )
     with patch.object(
         settings,

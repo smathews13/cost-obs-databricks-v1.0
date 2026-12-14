@@ -1,13 +1,14 @@
 """Every billing endpoint must stay inside the admin-saved workspace scope."""
 
+import asyncio
 import re
 
+import httpx
 import pytest
 from fastapi import FastAPI
-from fastapi.testclient import TestClient
 
 from server import workspace_filter
-from server.routers import billing
+from server.routers import billing, settings
 
 SCOPED_DATA = re.compile(r"system\.billing\.usage|`?daily_\w+`?")
 # Account ID and cloud name only; no spend.
@@ -38,9 +39,29 @@ def sent(monkeypatch):
 @pytest.mark.parametrize("path", ENDPOINTS)
 def test_billing_endpoint_only_reads_the_saved_scope(sent, monkeypatch, path, mv_available):
     monkeypatch.setattr(billing, "_check_mv_available", lambda: mv_available)
+    monkeypatch.setattr(settings, "_load_settings_namespace", lambda *args, **kwargs: None)
+    # Run the queued producer before the workspace mocks are torn down. A
+    # pending HTTP response alone does not exercise the cloud queries.
+    pending = []
+    monkeypatch.setattr(billing, "start_bundle_compute", lambda key, fn, **kw: pending.append(fn))
+    monkeypatch.setattr(billing, "bundle_compute_is_pending", lambda key: False)
+    monkeypatch.setattr(billing, "delta_cache_get", lambda key: None)
+    monkeypatch.setattr(billing, "delta_cache_put", lambda *args, **kwargs: None)
+    monkeypatch.setattr(billing, "_account_ws_names_ts", float("inf"))
+    monkeypatch.setattr(billing, "get_host_url", lambda: "https://example.invalid")
     app = FastAPI()
     app.include_router(billing.router, prefix="/api/billing")
-    TestClient(app, raise_server_exceptions=False).get(f"/api/billing{path}")
+
+    async def request():
+        transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            await client.get(f"/api/billing{path}")
+
+    asyncio.run(request())
+    if path == "/cloud-costs-bundle":
+        assert len(pending) == 1
+        pending[0]()
+        assert any(SCOPED_DATA.search(sql) for sql in sent)
 
     for sql in sent:
         if SCOPED_DATA.search(sql):

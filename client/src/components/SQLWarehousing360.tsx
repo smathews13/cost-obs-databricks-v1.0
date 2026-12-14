@@ -34,6 +34,7 @@ import {
 } from "@/hooks/useBillingData";
 
 interface SQLWarehousing360Props {
+  canDrillIntoUsers?: boolean;
   sqlBreakdownData: GranularBreakdownResponse | undefined;
   queryData: DBSQLDashboardBundle | undefined;
   isLoading: boolean;
@@ -195,7 +196,7 @@ async function loadSourceQueries(
   return result.queries || [];
 }
 
-export function SQLWarehousing360({ queryData, isLoading, isError, topQueriesData, topQueriesLoading, host, startDate, endDate, workspaceIds, workspaceNameMap }: SQLWarehousing360Props) {
+export function SQLWarehousing360({ queryData, isLoading, isError, topQueriesData, topQueriesLoading, host, startDate, endDate, workspaceIds, workspaceNameMap, canDrillIntoUsers = false }: SQLWarehousing360Props) {
   const spNameMap = useSpNameMap();
   const [sortField, setSortField] = useState<SortField>("cost");
   const [sortDirection, setSortDirection] = useState<SortDirection>("desc");
@@ -319,7 +320,7 @@ export function SQLWarehousing360({ queryData, isLoading, isError, topQueriesDat
       if (endDate) params.set("end_date", endDate);
       return fetch(buildFilteredUrl("/api/dbsql/queries-by-user", params, workspaceIds)).then(r => r.json());
     },
-    enabled: !!selectedUser,
+    enabled: canDrillIntoUsers && !!selectedUser,
     staleTime: 5 * 60 * 1000,
   });
 
@@ -685,14 +686,14 @@ export function SQLWarehousing360({ queryData, isLoading, isError, topQueriesDat
             <div className="rounded-lg bg-white p-6 border " style={{ borderColor: C.hairline }}>
               <div className="mb-4 flex items-center justify-between">
                 <h3 className="text-lg font-semibold text-gray-900">Top Users by Query Spend</h3>
-                <span className="text-xs font-medium" style={{ color: C.lava }}>Click a bar to drill down ↓</span>
+                {canDrillIntoUsers && <span className="text-xs font-medium" style={{ color: C.lava }}>Click a bar to drill down ↓</span>}
               </div>
               <ResponsiveContainer width="100%" height={300}>
                   <BarChart
                     data={userBarData}
                     layout="vertical"
                     margin={{ left: 0, right: 70 }}
-                    style={{ cursor: "pointer" }}
+                    style={canDrillIntoUsers ? { cursor: "pointer" } : undefined}
                   >
                     <XAxis type="number" tickFormatter={USER_BAR_TICK_FMT} stroke={C.muted} fontSize={12} tickMargin={8} />
                     <YAxis
@@ -711,7 +712,7 @@ export function SQLWarehousing360({ queryData, isLoading, isError, topQueriesDat
                       dataKey="total_spend"
                       radius={[0, 4, 4, 0]}
                       isAnimationActive={false}
-                      onClick={(entry: BarRectangleItem) => {
+                      onClick={canDrillIntoUsers ? (entry: BarRectangleItem) => {
                         const payload: unknown = entry.payload;
                         const user = isUserBarDatum(entry)
                           ? entry
@@ -721,7 +722,7 @@ export function SQLWarehousing360({ queryData, isLoading, isError, topQueriesDat
                         if (user) {
                           setSelectedUser({ raw: user.rawUser, display: user.user });
                         }
-                      }}
+                      } : undefined}
                     >
                       {userBarData.map((_entry, idx) => (
                         <Cell key={idx} fill={seriesColor(idx)} />
@@ -731,7 +732,7 @@ export function SQLWarehousing360({ queryData, isLoading, isError, topQueriesDat
                   </BarChart>
               </ResponsiveContainer>
               <div className="flex flex-wrap gap-2">
-                {userBarData.map((user) => (
+                {canDrillIntoUsers && userBarData.map((user) => (
                   <button
                     key={user.rawUser}
                     type="button"
@@ -1200,7 +1201,7 @@ export function SQLWarehousing360({ queryData, isLoading, isError, topQueriesDat
         </Dialog>
       )}
       {/* User Query Drilldown Modal */}
-      {selectedUser && (
+      {canDrillIntoUsers && selectedUser && (
         <Dialog
           open
           onClose={() => setSelectedUser(null)}

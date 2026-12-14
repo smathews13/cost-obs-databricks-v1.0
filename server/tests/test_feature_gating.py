@@ -2,10 +2,9 @@
 
 Covers:
 - _calc_overall() produces correct readiness strings for all cases
-- _build_warehouse_item() sets granted=False and fix_sql when warehouse is denied
+- _build_warehouse_item() directs warehouse denials to the warehouse owner
 - _build_fix_sql() generates valid SQL targeting the SP principal
 - _check_readiness_sync() routes denied tables to core vs. enhanced correctly
-- Warehouse permission denied produces fix_sql (maps to "Grant SQL" in UI)
 - All-core-denied produces "not_ready" (worst case, no partial optimism)
 
 Run with: pytest server/tests/test_feature_gating.py -v
@@ -71,7 +70,7 @@ class TestCalcOverall:
 
 
 # ---------------------------------------------------------------------------
-# _build_warehouse_item — fix_sql generation on denial
+# _build_warehouse_item — manual guidance on denial
 # ---------------------------------------------------------------------------
 
 class TestBuildWarehouseItem:
@@ -93,12 +92,13 @@ class TestBuildWarehouseItem:
         item = _build_warehouse_item(self._denied_result(), "wh-123", "sp-abc")
         assert item["granted"] is False
 
-    def test_denied_includes_fix_sql(self):
+    def test_denied_refers_to_warehouse_owner_without_sql(self):
         item = _build_warehouse_item(self._denied_result(), "wh-123", "sp-abc")
-        assert "fix_sql" in item
-        assert "GRANT CAN_USE" in item["fix_sql"]
-        assert "wh-123" in item["fix_sql"]
-        assert "sp-abc" in item["fix_sql"]
+        assert "fix_sql" not in item
+        assert "warehouse owner" in item["error"]
+        assert "CAN_USE" in item["error"]
+        assert "wh-123" in item["error"]
+        assert "sp-abc" in item["error"]
 
     def test_denied_includes_error_message(self):
         item = _build_warehouse_item(self._denied_result(), "wh-123", "sp-abc")

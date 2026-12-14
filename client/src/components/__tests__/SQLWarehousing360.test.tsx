@@ -69,6 +69,7 @@ afterEach(() => {
 function renderSQLView(
   queryData: DBSQLDashboardBundle | undefined,
   opts: {
+    canDrillIntoUsers?: boolean;
     isLoading?: boolean;
     isError?: boolean;
     topQueriesData?: import("@/types/billing").TopQueriesResponse;
@@ -81,6 +82,7 @@ function renderSQLView(
   const view = render(
     <QueryClientProvider client={client}>
       <SQLWarehousing360
+        canDrillIntoUsers={opts.canDrillIntoUsers}
         sqlBreakdownData={undefined}
         queryData={queryData}
         isLoading={opts.isLoading ?? false}
@@ -194,6 +196,26 @@ describe("SQLWarehousing360: available=true with zero-value summary renders $0",
       end_date: "2026-01-31",
     },
   };
+
+  it.each([false, true])("limits identity queries to admins (admin: %s)", async (canDrillIntoUsers) => {
+    renderSQLView({
+      ...zeroSummary,
+      by_user: {
+        ...BASE_BUNDLE_AVAILABLE,
+        users: [{ executed_by: "reader@example.com", query_source_type: "JOB", query_count: 2, total_spend: 5, total_dbus: 1 }],
+      },
+    }, { canDrillIntoUsers });
+    expect(screen.getByText("Top Users by Query Spend")).toBeVisible();
+    const button = screen.queryByRole("button", { name: /view queries for/i });
+    if (canDrillIntoUsers) {
+      await userEvent.click(button!);
+      await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(expect.stringContaining("/queries-by-user?")));
+    } else {
+      expect(button).not.toBeInTheDocument();
+      expect(screen.queryByText(/click a bar to drill down/i)).not.toBeInTheDocument();
+      expect(fetchMock).not.toHaveBeenCalledWith(expect.stringContaining("/queries-by-user?"));
+    }
+  });
 
   it("renders the 'Total Query Spend' KPI card", () => {
     renderSQLView(zeroSummary);

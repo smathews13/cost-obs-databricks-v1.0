@@ -63,7 +63,8 @@ def test_deployment_contract_matches_runtime_storage_and_access_model():
     assert "Serverless **Large**" in guide
     assert "Settings → Identity &" in guide
     assert "Databricks App ACLs" in guide
-    assert "defaults to Consumer" in guide
+    assert "Unlisted users are restricted" in guide
+    assert "defaults to Consumer" not in guide
     assert "SQL statement text" in guide
     assert "180, 365, 730, or 1,095" in guide
     assert "six calendar months" in guide

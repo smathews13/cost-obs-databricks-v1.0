@@ -7,7 +7,6 @@ import json
 import logging
 import os
 import re
-import threading
 import time
 from dataclasses import dataclass
 from enum import Enum
@@ -17,8 +16,6 @@ from fastapi import HTTPException, Request
 
 logger = logging.getLogger(__name__)
 
-_PERMISSION_CACHE_TTL_SECONDS = 60.0
-_PERMISSION_LKG_MAX_AGE_SECONDS = 300.0
 _PERMISSION_READ_TIMEOUT_SECONDS = 8.0
 _IDENTITY_VERIFY_TIMEOUT_SECONDS = 8.0
 _PROVISIONAL_SETUP_OWNER_FILE = os.path.join(
@@ -54,31 +51,48 @@ class PermissionStoreUnavailable(RuntimeError):
     """The durable permission state could not be proven."""
 
 
-_permission_cache_lock = threading.RLock()
-_permission_cache = PermissionSnapshot(
-    state=PermissionState.UNINITIALIZED,
-    admins=(),
-    consumers=(),
-    loaded_at=0.0,
-)
+def identity_is_trusted() -> bool:
+    """Only the managed Apps proxy supplies a trusted forwarded identity."""
+    return bool(os.getenv("DATABRICKS_APP_NAME", "").strip())
 
 
 def is_explicit_local_mode() -> bool:
     """Return whether insecure local identity/file fallbacks were explicitly enabled."""
 
-    return os.getenv("COST_OBS_ENV", "").strip().lower() == "local"
+    return not identity_is_trusted() and os.getenv("COST_OBS_ENV", "").strip().lower() == "local"
 
 
-def _request_header(request: Request, name: str) -> str:
-    return (request.headers.get(name) or "").strip()
+def _single_proxy_header(headers: Any, name: str) -> str:
+    if not identity_is_trusted():
+        return ""
+    values = headers.getlist(name) if hasattr(headers, "getlist") else [
+        value for key, value in headers.items() if key.lower() == name
+    ]
+    if len(values) != 1:
+        return ""
+    value = (values[0] or "").strip()
+    if "," in value or any(not 33 <= ord(char) <= 126 for char in value):
+        return ""
+    return value
+
+
+def trusted_email(headers: Any) -> str:
+    email = _single_proxy_header(headers, "x-forwarded-email")
+    return email.lower() if re.fullmatch(r"[^@]+@[^@]+", email) else ""
+
+
+def trusted_request_token(request: Request) -> str:
+    if not trusted_email(request.headers):
+        return ""
+    return _single_proxy_header(request.headers, "x-forwarded-access-token")
 
 
 def request_identity(request: Request) -> str:
     """Resolve request identity without trusting production environment fallbacks."""
 
-    forwarded = _request_header(request, "X-Forwarded-Email")
+    forwarded = trusted_email(request.headers)
     if forwarded:
-        return forwarded.lower()
+        return forwarded
     if is_explicit_local_mode():
         local_user = os.getenv("COST_OBS_LOCAL_USER", "").strip()
         if local_user:
@@ -133,6 +147,8 @@ def _snapshot_from_rows(rows: list[dict[str, Any]]) -> PermissionSnapshot:
     ]
     admins = tuple(dict.fromkeys([*owner_emails, *admin_emails]))
     consumers = tuple(email for email in dict.fromkeys(consumer_emails) if email not in admins)
+    if rows and not admins:
+        raise PermissionStoreUnavailable("Nonempty permissions have no administrator")
     state = PermissionState.CONFIGURED if admins else PermissionState.BOOTSTRAPPABLE
     return PermissionSnapshot(
         state=state,
@@ -146,13 +162,13 @@ def _snapshot_from_rows(rows: list[dict[str, Any]]) -> PermissionSnapshot:
 def _load_permission_snapshot_from_store() -> PermissionSnapshot:
     from server.db import execute_query
 
-    table = _ensure_permissions_table()
+    table = _permissions_table()
     rows = execute_query(
         f"SELECT role, email FROM {table}",
         None,
         no_cache=True,
     )
-    return _snapshot_from_rows(rows or [])
+    return _snapshot_from_rows(rows)
 
 
 def _local_permission_snapshot() -> PermissionSnapshot | None:
@@ -167,19 +183,6 @@ def _local_permission_snapshot() -> PermissionSnapshot | None:
         consumers=(),
         loaded_at=time.monotonic(),
     )
-
-
-def reset_permission_cache() -> None:
-    """Reset process-local permission state. Intended for tests and explicit writes."""
-
-    global _permission_cache
-    with _permission_cache_lock:
-        _permission_cache = PermissionSnapshot(
-            state=PermissionState.UNINITIALIZED,
-            admins=(),
-            consumers=(),
-            loaded_at=0.0,
-        )
 
 
 def _read_provisional_setup_owner() -> str | None:
@@ -222,58 +225,28 @@ def _clear_provisional_setup_owner(email: str) -> None:
         pass
 
 
-def _set_permission_cache(snapshot: PermissionSnapshot) -> PermissionSnapshot:
-    global _permission_cache
-    with _permission_cache_lock:
-        _permission_cache = snapshot
-    return snapshot
-
-
-def get_permission_snapshot_sync(*, force_refresh: bool = False) -> PermissionSnapshot:
-    """Load permissions, using configured last-known-good data for a bounded period."""
-
-    now = time.monotonic()
-    with _permission_cache_lock:
-        cached = _permission_cache
-    if (
-        not force_refresh
-        and cached.state is not PermissionState.UNINITIALIZED
-        and now - cached.loaded_at < _PERMISSION_CACHE_TTL_SECONDS
-    ):
-        return cached
+def get_permission_snapshot_sync() -> PermissionSnapshot:
+    """Never authorize from an earlier request, even during an outage."""
 
     try:
-        return _set_permission_cache(_load_permission_snapshot_from_store())
+        return _load_permission_snapshot_from_store()
     except Exception as exc:
         local = _local_permission_snapshot()
         if local is not None:
             logger.warning("Using explicit local-mode administrator identity")
-            return _set_permission_cache(local)
-        with _permission_cache_lock:
-            cached = _permission_cache
-        if (
-            cached.state is PermissionState.CONFIGURED
-            and now - cached.loaded_at <= _PERMISSION_LKG_MAX_AGE_SECONDS
-        ):
-            logger.warning(
-                "Permission store unavailable; using bounded configured last-known-good state"
-            )
-            return cached
-        logger.error("Durable permission state unavailable: %s", exc)
+            return local
+        logger.warning("Durable permission state unavailable (%s)", type(exc).__name__)
         raise PermissionStoreUnavailable(
             "Durable permission state is temporarily unavailable"
         ) from exc
 
 
-async def get_permission_snapshot(*, force_refresh: bool = False) -> PermissionSnapshot:
+async def get_permission_snapshot() -> PermissionSnapshot:
     """Read permissions off the event loop with a hard request-boundary timeout."""
 
     try:
         return await asyncio.wait_for(
-            asyncio.to_thread(
-                get_permission_snapshot_sync,
-                force_refresh=force_refresh,
-            ),
+            asyncio.to_thread(get_permission_snapshot_sync),
             timeout=_PERMISSION_READ_TIMEOUT_SECONDS,
         )
     except TimeoutError as exc:
@@ -318,6 +291,46 @@ async def require_admin(request: Request) -> str:
         ) from exc
 
 
+def _installer_email() -> str:
+    """Use the pinned installer or original Apps creator, never the last deployer."""
+    if is_explicit_local_mode():
+        return os.getenv("COST_OBS_LOCAL_USER", "").strip().lower()
+    if not identity_is_trusted():
+        return ""
+    configured = os.getenv("INSTALLER_EMAIL", "").strip().lower()
+    if configured:
+        return configured
+    from server.db import get_workspace_client
+
+    app = get_workspace_client().apps.get(os.environ["DATABRICKS_APP_NAME"].strip())
+    return str(app.creator or "").strip().lower()
+
+
+async def require_installer(request: Request) -> str:
+    """Verify the installer identity; this alone never grants app or setup access."""
+    email = await resolve_verified_apps_identity(request)
+    try:
+        installer = await asyncio.wait_for(
+            asyncio.to_thread(_installer_email), timeout=_IDENTITY_VERIFY_TIMEOUT_SECONDS
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Cannot verify app installer") from exc
+    if not installer or email != installer:
+        raise HTTPException(status_code=403, detail="Only the installer can claim initial setup")
+    # An empty or missing permissions table is not proof of a new installation.
+    # Completion markers can veto bootstrap but can never grant a role.
+    from server.db import read_dbfs_setup_complete
+    from server.routers.setup import SETUP_DONE_FILE
+
+    if os.path.exists(SETUP_DONE_FILE) or await asyncio.to_thread(read_dbfs_setup_complete):
+        raise HTTPException(status_code=409, detail="Initial setup has already completed")
+    return email
+
+
+def _missing_setup_schema(exc: Exception) -> bool:
+    return any(code in str(exc) for code in ("SCHEMA_NOT_FOUND", "CATALOG_NOT_FOUND", "NO_SUCH_CATALOG"))
+
+
 async def require_setup_admin(request: Request) -> str:
     """Authorize setup, including the verified owner before storage is created."""
     try:
@@ -330,20 +343,24 @@ async def require_setup_admin(request: Request) -> str:
         if exc.status_code not in (403, 503):
             raise
 
-    email = await resolve_verified_apps_identity(request)
-    if _read_provisional_setup_owner() != email:
+    if _read_provisional_setup_owner() != request_identity(request):
         raise HTTPException(status_code=403, detail="The verified setup owner must complete initial setup")
+    email = await require_installer(request)
+    from server.db import get_catalog_schema
+
+    catalog, schema = await asyncio.to_thread(get_catalog_schema)
+    if not catalog or not schema:
+        return email
 
     try:
         won, _durable = await asyncio.wait_for(
             asyncio.to_thread(bootstrap_admin_atomic_sync, email),
             timeout=_PERMISSION_READ_TIMEOUT_SECONDS,
         )
-    except Exception:
-        # The catalog or schema may be selected but not created yet. The atomic
-        # provisional claim remains authoritative until a later setup step can
-        # create and populate the durable permissions table.
-        return email
+    except Exception as exc:
+        if _missing_setup_schema(exc):
+            return email
+        raise HTTPException(status_code=503, detail="Cannot verify durable setup owner") from exc
     if not won:
         raise HTTPException(
             status_code=409,
@@ -360,17 +377,19 @@ async def get_user_role(request: Request) -> str:
     try:
         snapshot = await get_permission_snapshot()
     except PermissionStoreUnavailable:
-        return "consumer"
+        return "restricted"
     if snapshot.state is PermissionState.CONFIGURED and email in snapshot.admins:
         return "admin"
-    return "consumer"
+    if snapshot.state is PermissionState.CONFIGURED and email in snapshot.consumers:
+        return "consumer"
+    return "restricted"
 
 
 async def resolve_verified_apps_identity(request: Request) -> str:
     """Verify the caller with their forwarded Databricks Apps OAuth token."""
 
-    forwarded_email = _request_header(request, "X-Forwarded-Email").lower()
-    token = _request_header(request, "x-forwarded-access-token")
+    forwarded_email = request_identity(request)
+    token = trusted_request_token(request)
     if is_explicit_local_mode() and not token:
         return request_identity(request)
     if not token:
@@ -397,12 +416,12 @@ async def resolve_verified_apps_identity(request: Request) -> str:
     except HTTPException:
         raise
     except Exception as exc:
-        logger.warning("Databricks Apps caller identity verification failed: %s", exc)
+        logger.warning("Databricks Apps caller identity verification failed (%s)", type(exc).__name__)
         raise HTTPException(
             status_code=401,
             detail="Databricks Apps caller identity could not be verified",
         ) from exc
-    if not verified_email or (forwarded_email and forwarded_email != verified_email):
+    if forwarded_email != verified_email:
         raise HTTPException(
             status_code=401,
             detail="Forwarded identity does not match the OAuth caller",
@@ -418,13 +437,13 @@ def bootstrap_admin_atomic_sync(email: str) -> tuple[bool, PermissionSnapshot]:
     normalized = email.strip().lower()
     table = _ensure_permissions_table()
     # Delta's optimistic concurrency control serializes concurrent writers to this
-    # table. The merge is unmatched only while no owner/admin is present, making
+    # table. The merge is unmatched only while the table is empty, making
     # the singleton ``owner`` insert a one-statement compare-and-set.
     try:
         execute_write(
             f"MERGE INTO {table} AS target "
             "USING (SELECT :email AS email) AS source "
-            "ON target.role IN ('owner', 'admin') "
+            "ON TRUE "
             "WHEN NOT MATCHED THEN INSERT (role, email, updated_at) "
             "VALUES ('owner', source.email, current_timestamp())",
             {"email": normalized},
@@ -441,24 +460,23 @@ def bootstrap_admin_atomic_sync(email: str) -> tuple[bool, PermissionSnapshot]:
         conflict_snapshot = _snapshot_from_rows(rows_after_conflict or [])
         if conflict_snapshot.state is not PermissionState.CONFIGURED:
             raise
-        snapshot = _set_permission_cache(conflict_snapshot)
-        return normalized in snapshot.admins, snapshot
+        return normalized in conflict_snapshot.admins, conflict_snapshot
     rows = execute_query(
         f"SELECT role, email FROM {table}",
         None,
         no_cache=True,
     )
-    snapshot = _set_permission_cache(_snapshot_from_rows(rows or []))
+    snapshot = _snapshot_from_rows(rows)
     return normalized in snapshot.admins, snapshot
 
 
 async def bootstrap_admin_atomic(request: Request) -> tuple[str, bool]:
     """Verify identity and atomically bootstrap exactly one durable administrator."""
 
-    email = await resolve_verified_apps_identity(request)
+    email = await require_installer(request)
     from server.db import get_catalog_schema
 
-    catalog, schema = get_catalog_schema()
+    catalog, schema = await asyncio.to_thread(get_catalog_schema)
     if not catalog or not schema:
         first_claim = _read_provisional_setup_owner() is None
         if not _claim_provisional_setup_owner(email):
@@ -480,7 +498,9 @@ async def bootstrap_admin_atomic(request: Request) -> tuple[str, bool]:
     except HTTPException:
         raise
     except Exception as exc:
-        logger.error("Atomic administrator bootstrap failed: %s", exc)
+        if _missing_setup_schema(exc) and _claim_provisional_setup_owner(email):
+            return email, True
+        logger.error("Atomic administrator bootstrap failed (%s)", type(exc).__name__)
         raise HTTPException(
             status_code=503,
             detail="Administrator bootstrap storage is unavailable",

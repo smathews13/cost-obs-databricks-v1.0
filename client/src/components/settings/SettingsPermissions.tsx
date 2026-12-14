@@ -1,4 +1,5 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useContext, useEffect, useId, useRef, useState } from "react";
+import { RefreshRoleContext } from "@/context/refreshRole";
 import { createPortal } from "react-dom";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { ReadinessChecks } from "./ReadinessChecks";
@@ -316,6 +317,7 @@ export function SettingsPermissions() {
     queryClient.refetchQueries({ queryKey: READINESS_QUERY_KEY });
   };
 
+  const refreshRole = useContext(RefreshRoleContext);
   const saveMutation = useMutation({
     mutationFn: async (data: Pick<UserPermissionsPayload, "admins" | "consumers">) => {
       const res = await fetch("/api/settings/user-permissions", {
@@ -331,7 +333,7 @@ export function SettingsPermissions() {
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["user-permissions"] });
-      queryClient.refetchQueries({ queryKey: ["user"] });
+      refreshRole();
       toast("Users updated");
     },
     onError: (e) => toast(e instanceof Error ? e.message : "Save failed"),
@@ -410,16 +412,15 @@ export function SettingsPermissions() {
     : overall === "not_ready" ? "Service principal cannot access required Databricks resources"
     : readinessLoading ? "Checking service-principal access…" : "Service-principal access has not been verified";
 
-  const spName = authStatus?.sp_display_name || authStatus?.sp_client_id || "<service-principal>";
+  const spName = authStatus?.sp_client_id || "<service-principal-client-id>";
   const cat = authStatus?.catalog || "<your_catalog>";
   const sch = authStatus?.schema || "<your_schema>";
-  const userEmail = authStatus?.user_email;
   const readinessChecks = [...(readiness?.core ?? []), ...(readiness?.enhanced ?? [])];
   const verifiedTableCount = readinessChecks.filter((check) => check.granted).length;
   const missingRequiredTables = readinessChecks.filter((check) => check.required && !check.granted);
   const appGrants =
 `-- System tables (billing + query history + compute + lakeflow + serving + access)
--- WHO: Must be run by a metastore admin or account admin.
+-- WHO: An authorized operator should run only the statements needed for enabled features.
 -- WHEN: Required once when the app is first created (SP is tied to the app, not the code).
 GRANT USE CATALOG ON CATALOG system TO \`${spName}\`;
 GRANT USE SCHEMA ON SCHEMA system.billing TO \`${spName}\`;
@@ -445,8 +446,7 @@ GRANT SELECT ON TABLE system.access.workspaces_latest TO \`${spName}\`;
 -- App schema (materialized views)
 GRANT USE CATALOG ON CATALOG \`${cat}\` TO \`${spName}\`;
 GRANT USE SCHEMA ON SCHEMA \`${cat}\`.\`${sch}\` TO \`${spName}\`;
-GRANT CREATE TABLE ON SCHEMA \`${cat}\`.\`${sch}\` TO \`${spName}\`;
-GRANT SELECT ON SCHEMA \`${cat}\`.\`${sch}\` TO \`${spName}\`;`;
+GRANT CREATE TABLE ON SCHEMA \`${cat}\`.\`${sch}\` TO \`${spName}\`;`;
 
   const preStyle: React.CSSProperties = {
     backgroundColor: T.codeBg,
@@ -513,9 +513,7 @@ GRANT SELECT ON SCHEMA \`${cat}\`.\`${sch}\` TO \`${spName}\`;`;
       <div data-testid="settings-users-section" style={{ fontSize: 13, fontWeight: 600, color: T.text, marginBottom: 4, display: "flex", alignItems: "baseline", justifyContent: "space-between" }}>
         <span>Users</span>
         <span style={{ fontSize: 12, fontWeight: 400, color: T.textSecondary }}>
-          {explicitAdminCount === 0
-            ? "Bootstrap mode: every authenticated user is an implicit Admin"
-            : "Anyone not listed is a Consumer (dashboards only)"}
+          Only listed Admins and Consumers can view reports.
         </span>
       </div>
       {explicitAdminCount === 1 && (
@@ -533,10 +531,8 @@ GRANT SELECT ON SCHEMA \`${cat}\`.\`${sch}\` TO \`${spName}\`;`;
         </div>
         {allUsers.length === 0 ? (
           <div style={{ padding: "12px 16px", fontSize: 12, color: T.textSecondary, fontStyle: "italic" }}>
-            No administrators are explicitly configured. The server currently treats every
-            authenticated user{permissions?.current_user ? `, including ${permissions.current_user} (you),` : ""} as
-            an implicit Admin so setup cannot lock itself out. Saving the first explicit Admin
-            ends bootstrap mode; unlisted users then become Consumers.
+            No roles are configured. The first verified setup owner claims the Admin role.
+            Unlisted users can open the app but cannot view reports.
           </div>
         ) : (
           allUsers.map(({ email, role }, i) => (
@@ -792,7 +788,7 @@ GRANT SELECT ON SCHEMA \`${cat}\`.\`${sch}\` TO \`${spName}\`;`;
             <div style={{ marginBottom: 12 }}>
               <Callout tone="warning">
                 <div style={{ fontWeight: 600, marginBottom: 4 }}>System-table grants pending</div>
-                <div style={{ marginBottom: 8 }}>Readiness found a missing service-principal grant. Affected metrics show <em>unavailable</em> (never $0.00) until access is repaired. Run this as a metastore admin, then re-check.</div>
+                <div style={{ marginBottom: 8 }}>Readiness found a missing service-principal grant. Affected metrics show <em>unavailable</em> (never $0.00) until access is repaired. Ask an authorized operator to run only the missing grants, then re-check.</div>
                 <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 8 }}>
                   <SecondaryButton onClick={copyGrantSql}><span className="inline-flex items-center gap-1.5">{copyIcon}{sqlCopied ? "Copied" : "Copy SQL"}</span></SecondaryButton>
                 </div>
@@ -803,7 +799,7 @@ GRANT SELECT ON SCHEMA \`${cat}\`.\`${sch}\` TO \`${spName}\`;`;
           <div style={{ border: `1px solid ${T.borderGroup}`, borderRadius: 8, overflow: "hidden" }}>
             <button type="button" onClick={() => setGrantsOpen(o => !o)} aria-expanded={grantsOpen}
               style={{ width: "100%", display: "flex", alignItems: "center", justifyContent: "space-between", padding: "10px 14px", background: "none", border: "none", cursor: "pointer", fontSize: 13, fontWeight: 500, color: T.text }}>
-              App runtime grants: exact SQL (run as metastore admin)
+              App runtime grants: SQL for an authorized operator
               <svg aria-hidden width="16" height="16" viewBox="0 0 16 16" fill="none"
                 style={{ color: T.textSecondary, flexShrink: 0, transform: grantsOpen ? "rotate(180deg)" : "rotate(0deg)", transition: "transform 140ms" }}>
                 <path d="m4 6 4 4 4-4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
@@ -811,17 +807,11 @@ GRANT SELECT ON SCHEMA \`${cat}\`.\`${sch}\` TO \`${spName}\`;`;
             </button>
             {grantsOpen && (
               <div style={{ borderTop: `1px solid ${T.borderRow}`, padding: "12px 14px", display: "flex", flexDirection: "column", gap: 8 }}>
-                <div style={{ fontSize: 12, color: T.textSecondary }}>Target SP: <MonoChip>{spName}</MonoChip> · Warehouse <strong>CAN_USE</strong> is managed from SQL Warehouse permissions.</div>
+                <div style={{ fontSize: 12, color: T.textSecondary }}>Target SP: <MonoChip>{authStatus.sp_display_name || "App service principal"}</MonoChip> · Warehouse <strong>CAN_USE</strong> is managed from SQL Warehouse permissions.</div>
                 <div style={{ display: "flex", justifyContent: "flex-end" }}>
                   <SecondaryButton onClick={copyGrantSql}><span className="inline-flex items-center gap-1.5">{copyIcon}{sqlCopied ? "Copied" : "Copy SQL"}</span></SecondaryButton>
                 </div>
                 <pre style={preStyle}>{appGrants}</pre>
-                {userEmail && userEmail !== spName && (
-                  <>
-                    <div style={{ fontSize: 12, color: T.textSecondary, marginTop: 4 }}>Optional: user read access for {userEmail}:</div>
-                    <pre style={preStyle}>{`GRANT SELECT ON SCHEMA \`${cat}\`.\`${sch}\` TO \`${userEmail}\`;`}</pre>
-                  </>
-                )}
               </div>
             )}
           </div>

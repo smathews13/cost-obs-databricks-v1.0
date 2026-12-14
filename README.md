@@ -60,6 +60,12 @@ All dashboard and setup SQL runs as the app service principal through the bound
 warehouse. Databricks Apps authenticates browser sessions; the forwarded user
 identity is used for in-app role checks, not SQL execution.
 
+**Before updating an existing deployment**, confirm the Owner can sign in
+and explicitly assign Consumer or Admin to everyone authorized for the
+deployment's full reporting scope. Unlisted users can open the app but
+cannot read dashboards. See [access and privacy](docs/deployment-guide.md#access-model)
+for setup requirements, masking, and audit logging.
+
 The app manages nine Delta aggregates:
 
 1. `daily_usage_summary`
@@ -75,14 +81,23 @@ The app manages nine Delta aggregates:
 The default aggregate history window is 180 days and can be changed to 365,
 730, or 1,095 days. Interactive API requests remain limited to six calendar
 months. The per-query aggregate stores user identity and SQL statement text
-from `system.query.history`; this is sensitive data. v1 has no global UI
-masking mode, and export anonymization does not redact on-screen or stored
-query text. Restrict Databricks App access and Unity Catalog access accordingly.
+from `system.query.history`. Consumer responses mask recognized identities and
+SQL text. Admins and direct readers of Delta tables may see the originals.
+Restrict Unity Catalog access independently.
 
-Databricks App ACLs decide who can open the app. In-app roles do not replace
-those ACLs: authenticated users not explicitly listed receive the Consumer
-role, which can view dashboards, while Admins can mutate settings, roles,
-sources, alerts, and managed data. The Owner is an Admin and cannot be demoted.
+## Access and recovery changes — 2026-12-14
+
+- App `CAN_USE` allows launch only. Consumers see the full configured reporting
+  scope, potentially the whole account. Admins manage roles, sources, settings
+  and data. The Owner remains an Admin.
+- The verified installer completes first-run setup. The app no longer grants
+  itself permissions on startup. An authorized operator runs the SQL shown in
+  **Settings → Identity & Permissions** and grants warehouse access separately.
+- Look for `cost_obs.access_change` in application logs to review role and
+  workspace scope changes and denied writes. Identifiers are masked.
+- During a temporary access-check failure the app hides reports and retries
+  once. Recovery preserves the current tab and drafts. Denial clears the session.
+  SQL reports distinguish unsupported shared data from a failed query.
 
 ## Release
 

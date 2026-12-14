@@ -38,6 +38,7 @@ class PermissionSnapshot:
     consumers: tuple[str, ...]
     loaded_at: float
     owner: str | None = None
+    owner_created: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -195,7 +196,7 @@ def _read_provisional_setup_owner() -> str | None:
         return None
 
 
-def _claim_provisional_setup_owner(email: str) -> bool:
+def _claim_provisional_setup_owner(email: str) -> tuple[str, bool]:
     """Atomically claim setup ownership while catalog/schema are unconfigured."""
     normalized = email.strip().lower()
     os.makedirs(os.path.dirname(_PROVISIONAL_SETUP_OWNER_FILE), exist_ok=True)
@@ -207,12 +208,17 @@ def _claim_provisional_setup_owner(email: str) -> bool:
             0o600,
         )
     except FileExistsError:
-        return _read_provisional_setup_owner() == normalized
+        if _read_provisional_setup_owner() != normalized:
+            raise HTTPException(409, "Initial setup has already been claimed by another user")
+        return normalized, False
     try:
         os.write(descriptor, payload)
     finally:
         os.close(descriptor)
-    return True
+    from server.access_audit import record
+
+    record("setup_claim", normalized, "saved", storage="provisional")
+    return normalized, True
 
 
 def _clear_provisional_setup_owner(email: str) -> None:
@@ -432,10 +438,31 @@ async def resolve_verified_apps_identity(request: Request) -> str:
 def bootstrap_admin_atomic_sync(email: str) -> tuple[bool, PermissionSnapshot]:
     """Atomically claim the durable singleton owner row for the first caller."""
 
+    from dataclasses import replace
+
+    from server.access_audit import roles_saved
     from server.db import execute_query, execute_write
 
     normalized = email.strip().lower()
     table = _ensure_permissions_table()
+    # MERGE rowcount is not reliable across connectors. Verify this write's
+    # timestamp, not just membership, including after an ambiguous commit.
+    claim_us = time.time_ns() // 1000
+
+    def read_result():
+        rows = execute_query(
+            f"SELECT role, email, unix_micros(updated_at) AS claim_us FROM {table}",
+            None,
+            no_cache=True,
+        ) or []
+        snapshot = _snapshot_from_rows(rows)
+        if snapshot.owner == normalized and any(
+            row["role"] == "owner" and row.get("claim_us") == claim_us for row in rows
+        ):
+            roles_saved(normalized, {}, [("owner", normalized)], "bootstrap_admin")
+            snapshot = replace(snapshot, owner_created=True)
+        return snapshot
+
     # Delta's optimistic concurrency control serializes concurrent writers to this
     # table. The merge is unmatched only while the table is empty, making
     # the singleton ``owner`` insert a one-statement compare-and-set.
@@ -445,28 +472,18 @@ def bootstrap_admin_atomic_sync(email: str) -> tuple[bool, PermissionSnapshot]:
             "USING (SELECT :email AS email) AS source "
             "ON TRUE "
             "WHEN NOT MATCHED THEN INSERT (role, email, updated_at) "
-            "VALUES ('owner', source.email, current_timestamp())",
-            {"email": normalized},
+            "VALUES ('owner', source.email, timestamp_micros(CAST(:claim_us AS BIGINT)))",
+            {"email": normalized, "claim_us": claim_us},
         )
     except Exception:
         # Concurrent Delta writers may surface an optimistic-transaction conflict.
         # Resolve it by reading the committed winner; only re-raise if no durable
         # administrator exists after the failed compare-and-set.
-        rows_after_conflict = execute_query(
-            f"SELECT role, email FROM {table}",
-            None,
-            no_cache=True,
-        )
-        conflict_snapshot = _snapshot_from_rows(rows_after_conflict or [])
+        conflict_snapshot = read_result()
         if conflict_snapshot.state is not PermissionState.CONFIGURED:
             raise
         return normalized in conflict_snapshot.admins, conflict_snapshot
-    rows = execute_query(
-        f"SELECT role, email FROM {table}",
-        None,
-        no_cache=True,
-    )
-    snapshot = _snapshot_from_rows(rows)
+    snapshot = read_result()
     return normalized in snapshot.admins, snapshot
 
 
@@ -478,13 +495,7 @@ async def bootstrap_admin_atomic(request: Request) -> tuple[str, bool]:
 
     catalog, schema = await asyncio.to_thread(get_catalog_schema)
     if not catalog or not schema:
-        first_claim = _read_provisional_setup_owner() is None
-        if not _claim_provisional_setup_owner(email):
-            raise HTTPException(
-                status_code=409,
-                detail="Initial setup has already been claimed by another user",
-            )
-        return email, first_claim
+        return _claim_provisional_setup_owner(email)
     try:
         won, snapshot = await asyncio.wait_for(
             asyncio.to_thread(bootstrap_admin_atomic_sync, email),
@@ -498,8 +509,8 @@ async def bootstrap_admin_atomic(request: Request) -> tuple[str, bool]:
     except HTTPException:
         raise
     except Exception as exc:
-        if _missing_setup_schema(exc) and _claim_provisional_setup_owner(email):
-            return email, True
+        if _missing_setup_schema(exc):
+            return _claim_provisional_setup_owner(email)
         logger.error("Atomic administrator bootstrap failed (%s)", type(exc).__name__)
         raise HTTPException(
             status_code=503,
@@ -511,7 +522,7 @@ async def bootstrap_admin_atomic(request: Request) -> tuple[str, bool]:
             detail="An administrator has already been configured",
         )
     _clear_provisional_setup_owner(email)
-    return email, snapshot.admins[0] == email
+    return email, snapshot.owner_created
 
 
 _SENSITIVE_DIAGNOSTIC_KEYS = {

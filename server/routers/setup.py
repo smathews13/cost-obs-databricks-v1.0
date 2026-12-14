@@ -1443,13 +1443,9 @@ def _refresh_cur_tables_task(catalog: str, schema: str, s3_path: str | None):
 @router.post("/bootstrap-admin")
 async def bootstrap_admin(request: Request) -> dict[str, Any]:
     """Atomically claim the one-time administrator slot for a verified Apps caller."""
-    from server.access_audit import roles_saved
     from server.auth import bootstrap_admin_atomic
 
     user_email, first_claim = await bootstrap_admin_atomic(request)
-    if first_claim:
-        # The singleton claim only writes the previously empty owner slot.
-        roles_saved(user_email, {}, [("owner", user_email.strip().lower())], "bootstrap_admin")
     return {
         "status": "ok",
         "email": user_email,

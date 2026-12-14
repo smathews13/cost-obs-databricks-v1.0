@@ -132,18 +132,37 @@ async def test_build_uses_app_identity_and_restores_caller(admin, background, mo
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("first_claim", [True, False])
-async def test_bootstrap_audits_new_owner_only(admin, first_claim):
+async def test_bootstrap_audits_new_owner_only(admin, tmp_path, monkeypatch):
     email = "admin@example.org"
+    monkeypatch.setattr(auth, "_PROVISIONAL_SETUP_OWNER_FILE", str(tmp_path / "claim"))
+    rows = []
+
+    def merge(sql, params):
+        if not rows:
+            rows.append({"role": "owner", **params})
+        return -1
+
     with (
-        patch.object(auth, "bootstrap_admin_atomic", AsyncMock(return_value=(email, first_claim))),
+        patch.object(auth, "require_installer", AsyncMock(return_value=email)),
+        patch.object(auth, "_ensure_permissions_table", return_value="permissions"),
+        patch("server.db.get_catalog_schema", return_value=("", "")) as target,
+        patch("server.db.execute_write", side_effect=merge),
+        patch("server.db.execute_query", return_value=rows),
+        patch.object(access_audit, "record") as event,
         patch.object(access_audit, "roles_saved") as saved,
     ):
-        await setup.bootstrap_admin(admin)
-    if first_claim:
-        saved.assert_called_once_with(email, {}, [("owner", email)], "bootstrap_admin")
-    else:
+        assert (await setup.bootstrap_admin(admin))["first_claim"]
+        assert not (await setup.bootstrap_admin(admin))["first_claim"]
+        event.assert_called_once_with("setup_claim", email, "saved", storage="provisional")
         saved.assert_not_called()
+        target.return_value = ("catalog", "schema")
+        with (
+            patch.object(auth, "require_admin", AsyncMock(side_effect=auth.HTTPException(503))),
+            patch.object(auth, "request_identity", return_value=email),
+        ):
+            assert await auth.require_setup_admin(admin) == email
+        assert not (await setup.bootstrap_admin(admin))["first_claim"]
+        saved.assert_called_once_with(email, {}, [("owner", email)], "bootstrap_admin")
 
 
 @pytest.mark.asyncio

@@ -21,6 +21,7 @@ optimization, and optional AWS, Azure, or Google Cloud actual-cost reporting.
 - [Canonical deployment, upgrade, rollback, and uninstall guide](docs/deployment-guide.md)
 - [Documentation registry](docs/index.md)
 - [Pre-deployment checklist](docs/PRE_DEPLOYMENT_CHECKLIST.md)
+- [Post-deployment smoke check](docs/post-deploy-smoke-check.md)
 - [Operator support runbook](docs/support-runbook.md)
 - [Release verification](docs/RELEASE_CHECKS.md)
 - [Architecture source](cost-obs-architecture.md)
@@ -85,16 +86,24 @@ from `system.query.history`. Consumer responses mask recognized identities and
 SQL text. Admins and direct readers of Delta tables may see the originals.
 Restrict Unity Catalog access independently.
 
-## Access and recovery changes — 2026-12-14
+## Access and recovery — updated 2026-12-15
 
 - App `CAN_USE` allows launch only. Consumers see the full configured reporting
   scope, potentially the whole account. Admins manage roles, sources, settings
   and data. The Owner remains an Admin.
-- The verified installer completes first-run setup. The app no longer grants
-  itself permissions on startup. An authorized operator runs the SQL shown in
+- First-run setup verifies the original app creator or the installer specified
+  by `INSTALLER_EMAIL` using the forwarded OAuth token. A temporary claim
+  permits setup only. Keep the app behind the Databricks Apps proxy.
+- Choose the workspace pool during initial setup. An empty selection means
+  **all workspaces**. `COST_OBS_WORKSPACES` overrides the saved selection.
+  If the Delta save fails, retry before completing setup.
+- The app does not grant itself permissions on startup. An authorized
+  operator runs the SQL shown in
   **Settings → Identity & Permissions** and grants warehouse access separately.
-- Look for `cost_obs.access_change` in application logs to review role and
-  workspace scope changes and denied writes. Identifiers are masked.
+- Look for `cost_obs.access_change` in application logs. `setup_claim` is
+  temporary; `bootstrap_admin` records the confirmed owner grant. Reopening
+  setup does not count as another grant. Role and workspace changes and
+  denied writes use masked identifiers.
 - During a temporary access-check failure the app hides reports and retries
   once. Recovery preserves the current tab and drafts. Denial clears the session.
   SQL reports distinguish unsupported shared data from a failed query.
@@ -108,13 +117,12 @@ v1.2 is the final documented legacy line and the supported source for migration
 to v2. Redeploying from Git upgrades v1.0 or v1.1 without a separate data
 migration; setup builds any missing aggregate tables.
 
-Run the documented checks before releasing:
+After a Git redeploy, confirm the Owner can sign in, a Consumer can view
+masked reports, and an unlisted user cannot open dashboards. Compare spend
+for a known date range and workspace against billing records. Historical
+list-price calculations use the price effective when usage occurred.
 
-```bash
-bash scripts/release-check.sh --full
-```
-
-The internal repository is the source of truth. Maintainers commit the
-pre-built `static/` artifact, push internal `origin/main`, and then run
-`sync-mirror.sh`. Do not rebuild during mirror publication or push the public
-remote directly.
+The public release includes the prebuilt frontend. Customers do not need
+the internal release tooling. Maintainers run
+`bash scripts/release-check.sh --full` in the internal checkout and publish from committed `main` with
+`bash sync-mirror.sh`; never push directly to the public mirror.

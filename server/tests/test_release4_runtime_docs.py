@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import json
 import logging
 import re
 import tomllib
@@ -81,12 +82,13 @@ def test_request_middleware_returns_and_propagates_correlation_id(caplog):
     completion_record = next(
         record
         for record in caplog.records
-        if record.name == "server.app" and "Request completed" in record.message
+        if record.name == "cost_obs.api_access"
     )
     assert endpoint_record.request_id == request_id
     assert completion_record.request_id == request_id
-    assert "status=200" in completion_record.message
-    assert "duration_ms=" in completion_record.message
+    event = json.loads(completion_record.message)
+    assert event["http.response.status_code"] == 200
+    assert event["duration_ms"] >= 0
 
 
 def test_request_middleware_logs_redacted_failure_without_changing_error_semantics(
@@ -99,12 +101,13 @@ def test_request_middleware_logs_redacted_failure_without_changing_error_semanti
     failure_record = next(
         record
         for record in caplog.records
-        if record.name == "server.app" and "Request failed" in record.message
+        if record.name == "cost_obs.api_access"
     )
     assert re.fullmatch(r"[0-9a-f]{32}", failure_record.request_id)
-    assert "duration_ms=" in failure_record.message
-    assert "exception_type=RuntimeError" in failure_record.message
-    assert "exception=upstream failed token=[redacted] [redacted-url]" in (failure_record.message)
+    event = json.loads(failure_record.message)
+    assert event["duration_ms"] >= 0
+    assert event["outcome"] == "failed" and event["http.response.status_code"] == 500
+    assert "upstream failed" not in failure_record.message
     assert "do-not-log" not in caplog.text
     assert "private.example" not in caplog.text
 

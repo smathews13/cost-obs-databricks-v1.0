@@ -97,6 +97,7 @@ class ReportAccessMiddleware(BaseHTTPMiddleware):
                 response = await call_next(request)
             else:
                 role = await auth.get_user_role(request)
+                request.state.cost_obs_role = role
                 if role != "admin":
                     if read and path == _SETUP_STATUS:
                         if role == "restricted" and auth._read_provisional_setup_owner() == email:
@@ -109,6 +110,7 @@ class ReportAccessMiddleware(BaseHTTPMiddleware):
                         raise HTTPException(403, "Access to this resource has not been granted.")
                     elif path in {"/api/setup/readiness", "/api/settings/mv-sources"} and request.query_params:
                         raise HTTPException(403, "Detailed checks require an administrator.")
+                request.state.cost_obs_role = role
                 response = await call_next(request)
                 if role not in {"admin", "installer"}:
                     response = await _consumer_response(response, path)

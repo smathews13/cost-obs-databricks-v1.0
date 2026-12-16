@@ -5,13 +5,10 @@ import concurrent.futures
 import concurrent.futures.thread as _fut_thread
 import logging
 import os
-import re
 import threading
 import time
-import uuid
 import weakref
 from contextlib import asynccontextmanager
-from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs
 
@@ -20,6 +17,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
+from server.access_audit import request_id as _request_id
+from server.api_audit import AuditedFastAPI
+from server.api_audit import RequestLoggingMiddleware as RequestLoggingMiddleware
 from server.report_access import ReportAccessMiddleware
 from server.routers import (
     aiml,
@@ -44,8 +44,6 @@ from server.workspace_filter import (
     reset_include_historical_workspaces,
     set_include_historical_workspaces,
 )
-
-_request_id: ContextVar[str] = ContextVar("request_id", default="-")
 
 
 def current_request_id() -> str:
@@ -178,89 +176,6 @@ class RequestContextMiddleware:
                     _request_cache_tag.reset(cache_tag_token)
         else:
             await self.app(scope, receive, send)
-
-
-_SENSITIVE_EXCEPTION_VALUE = re.compile(
-    r"(?i)\b(authorization|token|password|secret|api[_-]?key)"
-    r"(\s*[:=]\s*)([^\s,;]+)"
-)
-_BEARER_VALUE = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+")
-_URL_VALUE = re.compile(r"https?://[^\s]+", re.IGNORECASE)
-
-
-def _safe_exception_detail(exc: BaseException) -> str:
-    """Return useful exception context with common credential shapes removed."""
-    detail = str(exc).replace("\r", " ").replace("\n", " ")
-    detail = _SENSITIVE_EXCEPTION_VALUE.sub(r"\1\2[redacted]", detail)
-    detail = _BEARER_VALUE.sub("Bearer [redacted]", detail)
-    detail = _URL_VALUE.sub("[redacted-url]", detail)
-    return detail[:300] or "(no message)"
-
-
-class RequestLoggingMiddleware:
-    """Pure ASGI request logging with correlation IDs and unchanged errors."""
-
-    def __init__(self, app):
-        self.app = app
-
-    async def __call__(self, scope, receive, send):
-        if scope["type"] != "http":
-            await self.app(scope, receive, send)
-            return
-
-        request_id = uuid.uuid4().hex
-        request_id_token = _request_id.set(request_id)
-        started_at = time.monotonic()
-        status_code: int | None = None
-
-        async def send_with_request_id(message):
-            nonlocal status_code
-            if message["type"] == "http.response.start":
-                status_code = int(message["status"])
-                headers = [
-                    (name, value)
-                    for name, value in message.get("headers", [])
-                    if name.lower() != b"x-request-id"
-                ]
-                headers.append((b"x-request-id", request_id.encode("ascii")))
-                message = {**message, "headers": headers}
-            await send(message)
-
-        method = scope.get("method", "UNKNOWN")
-        path = scope.get("path", "")
-        client = scope.get("client")
-        client_host = client[0] if client else "unknown"
-        logger.info(
-            "Request started method=%s path=%s client=%s",
-            method,
-            path,
-            client_host,
-        )
-        try:
-            await self.app(scope, receive, send_with_request_id)
-        except BaseException as exc:
-            duration_ms = (time.monotonic() - started_at) * 1000
-            logger.error(
-                "Request failed method=%s path=%s duration_ms=%.1f "
-                "exception_type=%s exception=%s",
-                method,
-                path,
-                duration_ms,
-                type(exc).__name__,
-                _safe_exception_detail(exc),
-            )
-            raise
-        else:
-            duration_ms = (time.monotonic() - started_at) * 1000
-            logger.info(
-                "Request completed method=%s path=%s status=%s duration_ms=%.1f",
-                method,
-                path,
-                status_code if status_code is not None else "unknown",
-                duration_ms,
-            )
-        finally:
-            _request_id.reset(request_id_token)
 
 
 def setup_and_check_warehouse():
@@ -1134,7 +1049,7 @@ async def lifespan(app: FastAPI):
         logger.warning("Readiness executor shutdown failed (non-fatal): %s", _e)
 
 
-app = FastAPI(
+app = AuditedFastAPI(
     title="Cost Observability & Control (COC)",
     description="Cost observability and analytics control dashboard",
     version=APP_VERSION,
@@ -1158,7 +1073,6 @@ app.add_middleware(
 )
 
 # Added last so it wraps CORS responses as well as routed requests.
-app.add_middleware(RequestLoggingMiddleware)
 
 # Include routers
 app.include_router(health.router, prefix="/api", tags=["health"])

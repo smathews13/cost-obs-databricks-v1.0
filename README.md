@@ -16,6 +16,30 @@ Cost Observability v1 is a FastAPI and React Databricks App for account-level
 DBU cost analysis, chargeback, tagging, anomaly review, SQL warehouse
 optimization, and optional AWS, Azure, or Google Cloud actual-cost reporting.
 
+## How v1 works
+
+![v1 request and refresh paths from the dashboard and scheduler through FastAPI and the SQL warehouse to Unity Catalog and Delta](docs/images/architecture.svg)
+
+The app reads common summaries from nine Delta aggregates. For details and
+fallback queries it reads system tables through the same SQL warehouse.
+Scheduled refreshes update the aggregates incrementally. No Lakebase instance
+is required. See the [architecture guide](cost-obs-architecture.md).
+
+## Explore spend
+
+These previews use the v1 React components with synthetic data, not a live workspace.
+
+**Check the scope.** Compare total spend and DBUs with the daily average.
+The workspace count tells you how many workspaces the totals cover.
+
+![Spend summary for six example workspaces over 45 days](docs/images/kpi.png)
+
+**Investigate a change.** The calendar highlights the largest day-over-day
+changes. Switch to Table to compare dollar amounts, then narrow the date and
+workspace filters to investigate the workloads behind a spike.
+
+![Spend calendar showing a 31% increase on December 10 followed by a 19% decrease](docs/images/calendar.png)
+
 ## Documentation
 
 - [Canonical deployment, upgrade, rollback, and uninstall guide](docs/deployment-guide.md)
@@ -86,7 +110,7 @@ from `system.query.history`. Consumer responses mask recognized identities and
 SQL text. Admins and direct readers of Delta tables may see the originals.
 Restrict Unity Catalog access independently.
 
-## Access and recovery — updated 2026-12-15
+## Access and recovery — updated 2026-12-16
 
 - App `CAN_USE` allows launch only. Consumers see the full configured reporting
   scope, potentially the whole account. Admins manage roles, sources, settings
@@ -107,6 +131,26 @@ Restrict Unity Catalog access independently.
 - During a temporary access-check failure the app hides reports and retries
   once. Recovery preserves the current tab and drafts. Denial clears the session.
   SQL reports distinguish unsupported shared data from a failed query.
+
+## HTTP auditing and OpenTelemetry
+
+Every HTTP request reaching the application produces a `cost_obs.api_access`
+completion event in the application logs. This includes documented and hidden
+routes, health checks, preflight requests, denied calls and errors. Match the
+response `X-Request-ID` to `request_id` in the audit event and any related
+`cost_obs.access_change` events. Events use route templates and masked actors,
+not raw URLs, headers, request bodies or SQL.
+
+Local auditing needs no collector. For optional OTLP/HTTP export of access
+logs, traces and metrics, set `OTEL_EXPORTER_OTLP_ENDPOINT` to your approved
+HTTPS collector base URL (without `/v1/traces`) and redeploy. Supply any
+`OTEL_EXPORTER_OTLP_HEADERS` through secret management. Trace sampling and
+`OTEL_SDK_DISABLED=true` do not turn off local auditing. Verify a health
+request by its request ID before relying on the collector.
+
+These are application logs, not an immutable audit store. Configure retention
+and restricted access downstream. Requests stopped by the platform before
+they reach the app require platform logs.
 
 ## Release
 

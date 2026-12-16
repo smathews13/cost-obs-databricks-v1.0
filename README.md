@@ -126,3 +126,7 @@ The public release includes the prebuilt frontend. Customers do not need
 the internal release tooling. Maintainers run
 `bash scripts/release-check.sh --full` in the internal checkout and publish from committed `main` with
 `bash sync-mirror.sh`; never push directly to the public mirror.
+
+## License
+
+cost-obs is released under the Databricks License; see [LICENSE](LICENSE).
